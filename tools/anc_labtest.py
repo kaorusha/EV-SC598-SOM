@@ -1577,7 +1577,11 @@ def report(wavs, labels=None, f0s=None, out=None, name='anc_lab', title=None):
             labels = [m['base'].name for m in runs]
     out = Path(out) if out else Path(wavs[0]).resolve().parent
     out.mkdir(parents=True, exist_ok=True)
-    names = slide_names(float(np.mean([m['f0'] for m in runs])))
+    f0s_run = [m['f0'] for m in runs]
+    if max(f0s_run) > 1.05 * min(f0s_run):      # different fan duties: name the tones by order, the labels give f0
+        names = {q: q if 'f0' in q or q == 'total' else f'{q} band' for q in COMPONENTS}
+    else:
+        names = slide_names(float(np.mean(f0s_run)))
     steady = all(m['on_key'] == 'steady (attached)' for m in runs)
     L = [f'anc_labtest.py report, {time.strftime("%Y-%m-%d %H:%M")}']
     for lab, m in zip(labels, runs):
