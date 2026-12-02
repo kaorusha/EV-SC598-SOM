@@ -20,6 +20,9 @@ that load and switch it on before ANC starts (ANC_START_DELAY_S after boot). A r
   python tools/anc_labtest.py speed <wav> [--ref <wav> ...]   fan speed changes (generator switched during the run):
                                                          duty and f0 frame by frame, how fast each tone settles; the
                                                          --ref runs give the ANC-off level of the other duties
+  python tools/anc_labtest.py speed --sim <npz> --windows a-b,c-d [--signal fw]   the same for a tach_sim --save run
+  python tools/anc_labtest.py speedplot <speed.npz> ... --labels ... --out <png> [--tones 1 6] [--colors ...]
+                                                         slide figure: each tone against the time from the speed step
   python tools/anc_labtest.py pickup <wav> [--f0 HZ]     fan lines inside vs outside the wait-phase print freezes:
                                                          through the core (ADC side) or after the DAC
   python tools/anc_labtest.py listen --name "..." [--seconds 10] [--f0 HZ] [--notes "..."] [--windows a-b,c-d]
@@ -1148,7 +1151,61 @@ def speed(wav=None, refs=(), sim=None, windows=None, signal='fw'):
     print(txt)
     Path(str(base) + ' speed.txt').write_text(txt + '\n', encoding='utf-8')
     plot_speed(base, t, duty, f0, att, med, ev, offs, duties, labels)
-    print('Plot:', base.name + ' speed.png')
+    frm = [labels.index(e['kind'].split()[1]) if e['kind'].startswith('duty') else -1 for e in ev]
+    to = [labels.index(e['kind'].split()[3]) if e['kind'].startswith('duty') else -1 for e in ev]
+    np.savez(str(base) + ' speed.npz', title=title, t=t, duty=duty, f0=f0, duty_f0=[d['f0'] for d in duties],
+             ev_t0=[e['t0'] for e in ev], ev_kind=[e['kind'] for e in ev], ev_from=frm, ev_to=to,
+             **{f'att_{k}': v for k, v in att.items()}, **{f'med_{k}': v for k, v in med.items()})
+    print('Plot:', base.name + ' speed.png; frames for speedplot:', base.name + ' speed.npz')
+
+
+def speedplot(npzs, labels, out, step='up', tones=(1,), span=(-5.0, 30.0), colors=None, dashed=(), title=None):
+    """Slide figure: the attenuation of each tone in `tones` (1 s running median) against the time from the first
+    speed step up (or down) of every source, a `speed` .npz of a lab run or of a tach_sim run (speed --sim), so the
+    lab and the simulation can be read on one time axis. colors: indices into C_RUN per source (default in order);
+    dashed: indices of the sources drawn dashed (e.g. a second run of the same kind)."""
+    import matplotlib
+    matplotlib.use('Agg')
+    import matplotlib.pyplot as plt
+    if len(labels) != len(npzs):
+        sys.exit('speedplot: give one --labels entry per npz.')
+    colors = list(colors) if colors else list(range(len(npzs)))
+    curves = []
+    for path, lab in zip(npzs, labels):
+        z = np.load(path)
+        fs_ = z['duty_f0']
+        ups = [(t0, a, b) for t0, a, b in zip(z['ev_t0'], z['ev_from'], z['ev_to'])
+               if a >= 0 and (fs_[b] > fs_[a]) == (step == 'up')]
+        if not ups:
+            sys.exit(f'{path}: no speed step {step}.')
+        t0, a, b = ups[0]
+        print(f'{lab}: step {fs_[a]:.1f} -> {fs_[b]:.1f} Hz at {t0:+.1f} s from the ANC start ({path})')
+        curves.append((lab, z['t'] - t0, {k: z[f'med_{k}'] for k in tones}, fs_[a], fs_[b]))
+    tone_name = lambda k: 'f0' if k == 1 else f'{k} f0'   # noqa: E731
+    with plt.rc_context(SLIDE_RC):
+        fig, axs = plt.subplots(1, len(tones), figsize=(13.2, 4.7), sharey=True, squeeze=False)
+        for ax, k in zip(axs[0], tones):
+            for j, (lab, tt, med, fa, fb) in enumerate(curves):
+                s = (tt >= span[0]) & (tt <= span[1])
+                ax.plot(tt[s], med[k][s], color=C_RUN[colors[j] % len(C_RUN)], lw=2.0,
+                        ls='--' if j in dashed else '-', label=lab)
+            ax.axvline(0, color='#555555', lw=0.9, ls=':')
+            ax.axhline(0, color='#888888', lw=0.8)
+            ax.text(0.2, 0.03, f' speed step {curves[0][3]:.0f} → {curves[0][4]:.0f} Hz', fontsize=13, color='#444444',
+                    transform=ax.get_xaxis_transform())
+            ax.set_xlim(*span)
+            ax.set_xlabel('time from the speed step (s)')
+            ax.set_title(title or f"{tone_name(k)} at Err against that speed's ANC off, 1 s running median")
+            ax.grid(True, lw=0.6, color=GRID)
+            for sp in ('top', 'right'):
+                ax.spines[sp].set_visible(False)
+        axs[0, 0].set_ylabel('attenuation (dB)')
+        h, lab_ = axs[0, 0].get_legend_handles_labels()
+        fig.legend(h, lab_, loc='lower center', ncol=len(curves), frameon=False, fontsize=13)
+        fig.tight_layout(rect=(0, 0.09, 1, 1))
+        fig.savefig(out, dpi=100)
+        plt.close(fig)
+    print('Figure:', out)
 
 
 def plot_speed(base, t, duty, f0, att, med, ev, offs, duties, labels):
@@ -1888,6 +1945,16 @@ def main():
     v.add_argument('--sim', help='a tach_sim --save .npz instead of a run (FxNLMS measurements)')
     v.add_argument('--windows', help='with --sim: "a-b,c-d" s of d (no ANC) per duty, the ANC start duty first')
     v.add_argument('--signal', default='fw', help='with --sim: which simulated Err, e_<signal> (default fw)')
+    w = sub.add_parser('speedplot', help='slide figure: tone attenuation from the speed step, lab runs and sims')
+    w.add_argument('npz', nargs='+', help='"<run> speed.npz" files written by speed (lab or --sim)')
+    w.add_argument('--labels', nargs='+', required=True, help='one per npz')
+    w.add_argument('--out', required=True, help='png path')
+    w.add_argument('--step', choices=('up', 'down'), default='up', help='align on the first step up (default) or down')
+    w.add_argument('--tones', type=int, nargs='+', default=[1], help='orders, one panel each (default: 1 = f0)')
+    w.add_argument('--span', default='-5,30', help='"a,b": s around the step (default -5,30)')
+    w.add_argument('--colors', type=int, nargs='+', help='C_RUN index per npz (default: in order)')
+    w.add_argument('--dashed', type=int, nargs='+', default=[], help='npz indices drawn dashed')
+    w.add_argument('--title', help='panel title')
     u = sub.add_parser('pickup', help='fan lines inside vs outside the wait-phase print freezes: through the core '
                                       'or after the DAC')
     u.add_argument('wav')
@@ -1920,6 +1987,9 @@ def main():
         if (a.wav is None) == (a.sim is None) or (a.sim is not None and not a.windows):
             sys.exit('speed: give a run (wav) or --sim NPZ with --windows')
         speed(a.wav, a.ref, a.sim, a.windows, a.signal)
+    elif a.cmd == 'speedplot':
+        speedplot(a.npz, a.labels, a.out, a.step, a.tones, tuple(float(v) for v in a.span.split(',')), a.colors,
+                  a.dashed, a.title)
     elif a.cmd == 'pickup':
         pickup(a.wav, a.f0)
     elif a.cmd == 'listen':
