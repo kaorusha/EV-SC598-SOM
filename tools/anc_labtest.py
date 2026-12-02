@@ -100,6 +100,10 @@ ANC_AFTER_RUNNER = 31.0    # ANC start after the runner start, only for the run 
                            # find_anc_start. It grows with the boot prints: 28.1-28.6 s on 2026-11-17, 30.2 s with
                            # ANC_DIAG, 30.9-31.1 s with the 2026-11-18 builds (buttons, timed switch-off)
 F0_RANGE = (560.0, 640.0)  # fan f0 at 100% duty: 602 Hz in August, 595-603 Hz on 2026-11-17
+F0_SEARCH = (150.0, 650.0)  # fan_f0, any duty: 2026-12-01 f0 595.6 Hz at 100 %, 303.5 at 50 %, 190.5 at 30 %
+COMB_MAX = 4000.0           # fan_f0: lines k f0 up to here count in the harmonic comb
+COMB_MIN_DB = 3.0           # fan_f0: a line counts with its dB over the running median beyond this (less: against)
+BLADE_ORDER = 6             # fan_f0: the strongest fan lines are the multiples of 6 f0 (blade pass) at every duty
 TONE_HW = 6.0              # tone level = power within +-TONE_HW Hz
 SEG = int(0.5 * FS)        # PSD segment and hop
 HOP = int(0.25 * FS)
@@ -293,6 +297,41 @@ def find_f0(f, p, lo, hi):
     y0, y1, y2 = np.log(p[i - 1:i + 2] + 1e-30)
     d = 0.5 * (y0 - y2) / (y0 - 2 * y1 + y2)
     return float(f[i] + d * df), float(10 * np.log10(p[i] / max(med[i], 1e-30)))
+
+
+def fan_lines(c):
+    """Orders the fan_f0 comb looks at for a candidate f0 c: the shaft line f0 and the blade lines 6 f0, 12 f0, ...
+    up to COMB_MAX (2026-12-01 ANC off, dB over the +-40 Hz median: 100 % f0 26, 6 f0 26; 50 % f0 14, 6 f0 24,
+    12 f0 21; 30 % f0 4, 6 f0 13, 12 f0 21, 18 f0 13; the other orders mostly 0-10)."""
+    return [1] + [k for k in range(BLADE_ORDER, int(COMB_MAX // c) + 1, BLADE_ORDER)]
+
+
+def fan_f0(f, p):
+    """Fan f0 at any duty, from a mean PSD with ANC off. For each candidate in F0_SEARCH the comb adds up, over the
+    shaft line (weight 2) and the blade lines (fan_lines), how many dB the line stands over its +-40 Hz running median
+    minus COMB_MIN_DB (best of three bins), so a missing line counts against the candidate. A subharmonic then misses
+    blade lines (they fall on weak odd orders) and a multiple misses 6 f0 and 18 f0. When the result lies in F0_RANGE
+    (100 % duty) the f0 line is refined as before (find_f0). At lower duty that line is weak (2026-12-01, 50 %: the
+    strongest peak in 560-640 Hz was 2 f0, at 30 % 3 f0), so the most prominent line of the series is refined and
+    divided by its order. Returns (f0, text)."""
+    from scipy.signal import medfilt
+    df = f[1] - f[0]
+    pr = 10 * np.log10(np.maximum(p, 1e-30) / np.maximum(medfilt(p, int(80 / df) | 1), 1e-30)) - COMB_MIN_DB
+    pr3 = np.maximum(np.maximum(np.r_[pr[0], pr[:-1]], pr), np.r_[pr[1:], pr[-1]])
+    at = lambda fk: pr3[np.minimum(np.round(fk / df).astype(int), pr3.size - 1)]   # noqa: E731
+    cand = np.arange(F0_SEARCH[0], F0_SEARCH[1], 0.05)
+    score = 2 * at(cand)
+    for k in range(BLADE_ORDER, int(COMB_MAX // F0_SEARCH[0]) + 1, BLADE_ORDER):
+        score += np.where(k * cand <= COMB_MAX, at(k * cand), 0.0)
+    c = float(cand[np.argmax(score)])
+    if F0_RANGE[0] <= c <= F0_RANGE[1]:
+        f0, prom = find_f0(f, p, *F0_RANGE)
+        return f0, (f'f0 {f0:.2f} Hz (strongest peak in {F0_RANGE[0]:.0f}-{F0_RANGE[1]:.0f} Hz, {prom:.0f} dB over '
+                    f'its surroundings)')
+    k = max(fan_lines(c), key=lambda j: float(at(np.array(j * c))))
+    fk, prom = find_f0(f, p, k * c - 3 * df, k * c + 3 * df)
+    return fk / k, (f'f0 {fk / k:.2f} Hz (fan lines under {F0_RANGE[0]:.0f} Hz; refined on {k} f0 at {fk:.1f} Hz, '
+                    f'{prom:.0f} dB over its surroundings)')
 
 
 def components(f, p, f0):
@@ -598,8 +637,7 @@ def measure(wav, f0=None, buttons=None):
         ta, ta_how = find_anc_start(x, log, t_r, t_x)
     f, p_off, n_off = mean_psd(x, ta - 10.5, ta - 0.5)
     if f0 is None:
-        f0, prom = find_f0(f, p_off, *F0_RANGE)
-        f0_text = f'f0 {f0:.2f} Hz (strongest peak in {F0_RANGE[0]:.0f}-{F0_RANGE[1]:.0f} Hz, {prom:.0f} dB over its surroundings)'
+        f0, f0_text = fan_f0(f, p_off)
     else:
         f0_text = f'f0 {f0:.2f} Hz (given)'
     c_off = components(f, p_off, f0)
@@ -881,7 +919,7 @@ def track(wav, step=1.0):
     t_r, t_x = meta['runner_start_s'], meta['runner_exit_s']
     ta = meta['anc_start_s'] if 'anc_start_s' in meta else find_anc_start(x, log, t_r, t_x)[0]
     f, p_off, _ = mean_psd(x, ta - 10.5, ta - 0.5)
-    f0, _ = find_f0(f, p_off, *F0_RANGE)
+    f0, _ = fan_f0(f, p_off)
     a0, n = ta - 5.0, FS
     okm = frozen_free(x, a0, x.size / FS)
     w = np.hanning(n)
@@ -1583,7 +1621,7 @@ def main():
     r.add_argument('--buttons', action='store_true', help='pushbutton test: look for SW4 / SW3 edges after the start')
     z = sub.add_parser('analyze')
     z.add_argument('wav')
-    z.add_argument('--f0', type=float, help='fan f0 in Hz (default: the strongest peak in 560-640 Hz)')
+    z.add_argument('--f0', type=float, help='fan f0 in Hz (default: fan_f0, the fan line series with ANC off)')
     z.add_argument('--buttons', action='store_true', default=None,
                    help='look for SW4 / SW3 edges even if the .json does not say it was a pushbutton test')
     p = sub.add_parser('report', help='slide figures: bars, Err spectrum off/on, time course')
