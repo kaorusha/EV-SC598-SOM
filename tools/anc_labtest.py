@@ -17,6 +17,9 @@ that load and switch it on before ANC starts (ANC_START_DELAY_S after boot). A r
                                                          slide figures for 1-3 runs (below)
   python tools/anc_labtest.py diag <wav>                 ANC_DIAG output after a divergence trip ([DIAG] lines, snapshot)
   python tools/anc_labtest.py track <wav> [--step S]     second by second: fan f0 and tones, frozen J17 L (dumps)
+  python tools/anc_labtest.py speed <wav> [--ref <wav> ...]   fan speed changes (generator switched during the run):
+                                                         duty and f0 frame by frame, how fast each tone settles; the
+                                                         --ref runs give the ANC-off level of the other duties
   python tools/anc_labtest.py pickup <wav> [--f0 HZ]     fan lines inside vs outside the wait-phase print freezes:
                                                          through the core (ADC side) or after the DAC
   python tools/anc_labtest.py listen --name "..." [--seconds 10] [--f0 HZ] [--notes "..."] [--windows a-b,c-d]
@@ -945,6 +948,249 @@ def track(wav, step=1.0):
     Path(str(base) + ' track.txt').write_text(txt + '\n', encoding='utf-8')
 
 
+SPEED_HOP = 0.1            # speed: SEG (0.5 s) Hann frames every this many s
+SPEED_LINES = (1, 6, 12)   # speed: tones followed (k f0 <= COMB_MAX): f0, 6 f0, 12 f0 (3.6 kHz at 50 %)
+SPEED_TOL_DB = 3.0         # speed: a frame is at a duty when its 7-12 kHz level is within this of that duty's ANC-off
+                           # level. ANC works under 4 kHz; 2026-12-01: 100 % -64, 50 % -82, 30 % -92 dB
+SPEED_TRACK_BAND = (4500.0, 12000.0)   # speed: f0 is followed on the most prominent blade line here, above the ANC
+                           # reference band, so ANC does not take it away (2026-12-01 with ANC off / on, dB over its
+                           # surroundings: 100 % 18 f0 at 10.7 kHz 26 / 23, 50 % 24 f0 at 7.3 kHz 17 / 11; in the band
+                           # 100 % 6 f0 went from 26 to 1); below 2 SPEED_PROM_DB, the strongest line of fan_lines
+SPEED_TRACK = 0.015        # speed: that line is looked for within +-1.5 % of the duty's k f0 (overshoot 0.6 %) ...
+SPEED_PROM_DB = 6.0        # ... and used when it stands this far over the median of +-60 Hz, else the duty's f0
+SPEED_MED_S = 1.0          # speed: running median of the attenuation before the decisions below
+SPEED_OFF_DB = 3.0         # speed: output off (SW4) while no followed tone is this much quieter ...
+SPEED_OFF_S = 2.0          # ... for at least this long
+SPEED_STEADY_S = 5.0       # speed: steady attenuation of a stretch = median from this long after its start to its end
+SPEED_SETTLE_DB = 3.0      # speed: settled once the running median gets within this of the steady attenuation
+SPEED_MEAN_S = 4.5         # speed: power mean of the attenuation over the first this many s (tach_sim's step row)
+C_DUTY = ('#2a6fdb', '#e8702a', '#5b2c83')   # duties in --ref order (as C_RUN)
+
+
+def duty_ref(wav):
+    """ANC-off reference of one fan duty from the wait phase (10 s before the ANC start) of a run (duty_from_psd)."""
+    base, x, meta, log = load_run(wav)
+    ta = meta['anc_start_s'] if 'anc_start_s' in meta else find_anc_start(x, log, meta['runner_start_s'],
+                                                                             meta['runner_exit_s'])[0]
+    f, p, _ = mean_psd(x, ta - 10.5, ta - 0.5)
+    return duty_from_psd(f, p, base.name)
+
+
+def duty_from_psd(f, p, name):
+    """ANC-off reference of one fan duty from a mean PSD: f0 (fan_f0), the most prominent fan line to follow the
+    speed (SPEED_TRACK_BAND), the tone powers at k f0 (SPEED_LINES) and the 7-12 kHz level."""
+    from scipy.signal import medfilt
+    df = f[1] - f[0]
+    f0, f0_text = fan_f0(f, p)
+    pr = p / np.maximum(medfilt(p, int(80 / df) | 1), 1e-30)
+    prom = lambda j: float(10 * np.log10(np.max(pr[int(round(j * f0 / df)) - 1:int(round(j * f0 / df)) + 2])))  # noqa
+    ks = [j for j in range(BLADE_ORDER, int(SPEED_TRACK_BAND[1] // f0) + 1, BLADE_ORDER)
+          if j * f0 >= SPEED_TRACK_BAND[0]]
+    k = max(ks, key=prom) if ks else None
+    if k is None or prom(k) < 2 * SPEED_PROM_DB:
+        k = max(fan_lines(f0), key=prom)   # inside the ANC band: ANC may take it away
+    band = lambda lo, hi: float(np.sum(p[(f >= lo) & (f < hi)]) * df)   # noqa: E731
+    return dict(name=name, f0=f0, f0_text=f0_text, k=k, k_prom=prom(k), hf=10 * np.log10(band(7000, 12000)),
+                tones={j: band(j * f0 - TONE_HW, j * f0 + TONE_HW + 1e-9) for j in SPEED_LINES if j * f0 <= COMB_MAX})
+
+
+def run_median(v, n):
+    """Centred running median over n (odd) samples, ignoring NaN; NaN where the window holds no number."""
+    import warnings
+    h = n // 2
+    win = np.lib.stride_tricks.sliding_window_view(np.r_[np.full(h, np.nan), v, np.full(h, np.nan)], n)
+    with warnings.catch_warnings():
+        warnings.simplefilter('ignore', RuntimeWarning)
+        return np.nanmedian(win, axis=1)
+
+
+def speed_frames(x, ta, duties):
+    """Frame by frame from the ANC start: the duty (nearest 7-12 kHz level within SPEED_TOL_DB, else -1: between
+    duties), f0 (the duty's most prominent line within +-SPEED_TRACK, refined and divided by its order) and the
+    attenuation of each followed tone against that duty's ANC-off level (dB; NaN between duties)."""
+    w = np.hanning(SEG)
+    norm = FS * np.sum(w ** 2)
+    f = np.fft.rfftfreq(SEG, 1 / FS)
+    df = f[1] - f[0]
+    i_hf = (f >= 7000) & (f < 12000)
+    hf_ref = np.array([d['hf'] for d in duties])
+    starts = np.arange(int(ta * FS), x.size - SEG + 1, int(round(SPEED_HOP * FS)))
+    duty, f0, hf = np.full(starts.size, -1), np.full(starts.size, np.nan), np.zeros(starts.size)
+    att = {k: np.full(starts.size, np.nan) for k in SPEED_LINES}
+    for i0 in range(0, starts.size, 200):
+        s = starts[i0:i0 + 200]
+        P = 2 * np.abs(np.fft.rfft(x[s[:, None] + np.arange(SEG)] * w, axis=1)) ** 2 / norm
+        for j, p in enumerate(P):
+            i = i0 + j
+            hf[i] = 10 * np.log10(p[i_hf].sum() * df + 1e-30)
+            dist = np.abs(hf_ref - hf[i])
+            if dist.min() > SPEED_TOL_DB:
+                continue
+            duty[i] = int(np.argmin(dist))
+            d = duties[duty[i]]
+            fc = d['k'] * d['f0']
+            idx = np.flatnonzero(np.abs(f - fc) <= SPEED_TRACK * fc)
+            m = idx[np.argmax(p[idx])]
+            if p[m] >= 10 ** (SPEED_PROM_DB / 10) * np.median(p[np.abs(f - f[m]) <= 60.0]):
+                y0, y1, y2 = np.log(p[m - 1:m + 2] + 1e-30)
+                f0[i] = (f[m] + 0.5 * (y0 - y2) / (y0 - 2 * y1 + y2) * df) / d['k']
+            else:
+                f0[i] = d['f0']
+            for k, p_off in d['tones'].items():
+                sel = (f >= k * f0[i] - TONE_HW) & (f < k * f0[i] + TONE_HW + 1e-9)
+                att[k][i] = 10 * np.log10(p_off / max(p[sel].sum() * df, 1e-30))
+    return (starts + SEG / 2) / FS - ta, duty, f0, hf, att
+
+
+def speed(wav=None, refs=(), sim=None, windows=None, signal='fw'):
+    """Fan speed changes during a run, e.g. 100 % -> 50 % -> 100 % (2026-12-01): the duty and f0 frame by frame, and
+    for every stretch that starts a convergence (the ANC start, a duty change, SW4 on) the steady attenuation of
+    each tone, how long it took to get within SPEED_SETTLE_DB of it (from the start of the stretch), and its power
+    mean over the first SPEED_MEAN_S at the new duty. A duty change starts at the last frame at the old duty, i.e.
+    about when the generator was switched. The ANC-off level of the run's own duty comes from its wait phase, those
+    of the other duties from the wait phase of the --ref runs (same setup and day). Output off (SW4): no tone
+    SPEED_OFF_DB quieter for SPEED_OFF_S. Writes <name> speed.txt and <name> speed.png.
+
+    sim: a tach_sim --save .npz (FxNLMS repo: d = Err without ANC, e_<signal> = simulated Err, start = ANC start)
+    analysed the same way; the duties' ANC-off levels come from d in `windows` ("a-b,c-d" s, one per duty, the
+    first is where the ANC starts). It also gives "vs d": e against d at the same time, as tach_sim's tables do."""
+    import warnings
+    if sim is None:
+        base, x, meta, log = load_run(wav)
+        ta = meta['anc_start_s'] if 'anc_start_s' in meta else find_anc_start(x, log, meta['runner_start_s'],
+                                                                                 meta['runner_exit_s'])[0]
+        duties = [duty_ref(wav)] + [duty_ref(r) for r in refs]
+        title, att_d = Path(wav).name, None
+    else:
+        z = np.load(sim)
+        assert int(z['fs']) == FS, int(z['fs'])
+        d, x, ta = z['d'].astype(np.float64), z[f'e_{signal}'].astype(np.float64), float(z['start'])
+        duties = []
+        for w in windows.split(','):
+            a, b = (float(v) for v in w.split('-'))
+            f, p, _ = mean_psd(d, a, b, skip_frozen=False)
+            duties.append(duty_from_psd(f, p, f'd {a:g}-{b:g} s'))
+        base = Path(str(Path(sim))[:-4] + f' speed {signal}')
+        title = f'{Path(sim).name}, e_{signal}'
+        att_d = speed_frames(d, ta, duties)[4]
+    labels = [chr(ord('A') + i) for i in range(len(duties))]
+    t, duty, f0, hf, att = speed_frames(x, ta, duties)
+    med = {k: run_median(v, int(round(SPEED_MED_S / SPEED_HOP)) | 1) for k, v in att.items()}
+    pmean = lambda v: float(np.mean(10 ** (-v / 10)))   # noqa: E731  power re ANC off, from dB of attenuation
+    with warnings.catch_warnings():
+        warnings.simplefilter('ignore', RuntimeWarning)
+        best = np.nanmax(np.vstack([med[k] for k in SPEED_LINES]), axis=0)
+    offs, i = [], 0
+    low = (duty >= 0) & (best < SPEED_OFF_DB)
+    while i < t.size:
+        if low[i]:
+            j = i
+            while j + 1 < t.size and low[j + 1]:
+                j += 1
+            if (j - i + 1) * SPEED_HOP >= SPEED_OFF_S:
+                offs.append((float(t[i]), float(t[j] + SPEED_HOP)))
+            i = j
+        i += 1
+    ev, cur, last = [dict(kind='ANC start', t0=0.0, t_in=float(t[0]))], None, None
+    for i in np.flatnonzero(duty >= 0):
+        if cur is not None and duty[i] != cur:
+            ev.append(dict(kind=f'duty {labels[cur]} -> {labels[duty[i]]}', t0=float(0.5 * (t[last] + t[last + 1])),
+                           t_in=float(t[i])))
+        cur, last = duty[i], i
+    for a, b in offs:
+        ev += [dict(kind='output off', t0=a, t_in=a, off=True), dict(kind='output on (SW4)', t0=b, t_in=b)]
+    ev.sort(key=lambda e: e['t0'])
+    for e, nxt in zip(ev, ev[1:] + [dict(t0=float(t[-1] + SPEED_HOP))]):
+        e['t1'] = nxt['t0']
+        sel = (t >= e['t0']) & (t < e['t1']) & (duty >= 0)
+        if e.get('off') or not sel.any():
+            continue
+        e['duty'] = int(np.bincount(duty[sel]).argmax())
+        sel &= duty == e['duty']
+        e['f0'] = float(np.nanmedian(f0[sel]))
+        e['res'] = {}
+        for k in duties[e['duty']]['tones']:
+            st = sel & (t >= e['t0'] + SPEED_STEADY_S) & (t <= e['t1'] - 0.5)
+            steady = float(np.nanmedian(med[k][st])) if st.sum() * SPEED_HOP >= 3.0 else np.nan
+            hit = (np.flatnonzero(sel & (med[k] >= steady - SPEED_SETTLE_DB))
+                   if np.isfinite(steady) and steady >= 2 * SPEED_SETTLE_DB else [])
+            w45 = sel & (t < e['t_in'] + SPEED_MEAN_S)
+            m45 = -10 * np.log10(pmean(att[k][w45])) if w45.any() else np.nan
+            vs_d = (10 * np.log10(pmean(att_d[k][w45]) / pmean(att[k][w45])),
+                    10 * np.log10(pmean(att_d[k][st]) / pmean(att[k][st])) if st.any() else np.nan) \
+                if att_d is not None and w45.any() else None
+            e['res'][k] = (steady, float(t[hit[0]] - e['t0']) if len(hit) else np.nan, m45, vs_d)
+    name = lambda k: 'f0' if k == 1 else f'{k} f0'   # noqa: E731
+    L = [f'{title}: ANC start {ta:.2f} s; {SEG / FS:.1f} s frames every {SPEED_HOP:.1f} s from it',
+         f'Duties: ANC off from {"the wait phase" if sim is None else "d (no ANC) in the given windows"}; a frame is at '
+         f'the duty whose 7-12 kHz level is within {SPEED_TOL_DB:.0f} dB of its own (ANC leaves that band alone)']
+    for lab, d in zip(labels, duties):
+        L.append(f'  {lab}  f0 {d["f0"]:7.2f} Hz followed on {d["k"]} f0 ({d["k"] * d["f0"]:.0f} Hz, {d["k_prom"]:.0f} dB '
+                 f'over its surroundings), 7-12 kHz {d["hf"]:6.1f} dB  ({d["name"]})')
+    L.append(f'  frames between duties: {np.mean(duty < 0) * 100:.1f} %')
+    L.append('Stretches, s from the ANC start (a duty change counts from the last frame at the old duty; "in" = s '
+             'until the first frame at the new one).')
+    L.append(f'Per tone: steady attenuation (median from +{SPEED_STEADY_S:.0f} s to the end of the stretch), settle '
+             f'(s from the start of the stretch until the {SPEED_MED_S:.0f} s running median is within '
+             f'{SPEED_SETTLE_DB:.0f} dB of it), first = power mean over {SPEED_MEAN_S:.1f} s from the first frame at '
+             f'the duty; dB re that duty\'s ANC off' + ('' if att_d is None else
+                                                      '; [vs d: e against d at the same time, first / steady]') + ':')
+    for e in ev:
+        head = f'  {e["t0"]:+7.1f} to {e["t1"]:+7.1f}  {e["kind"]:18s}'
+        if e.get('off') or 'res' not in e:
+            L.append(head + ('  (output off: excluded)' if e.get('off') else '  (no frame at a duty)'))
+            continue
+        cells = [f'{name(k)} {s:5.1f} settle {"  -- " if not np.isfinite(st) else f"{st:4.1f}"} s first {m45:5.1f}'
+                 + ('' if vd is None else f' [vs d {vd[0]:5.1f} / {vd[1]:5.1f}]')
+                 for k, (s, st, m45, vd) in e['res'].items()]
+        L.append(head + f' {labels[e["duty"]]} in {e["t_in"] - e["t0"]:+4.1f} s, f0 {e["f0"]:7.2f} | ' + ' | '.join(cells))
+    txt = '\n'.join(L)
+    print(txt)
+    Path(str(base) + ' speed.txt').write_text(txt + '\n', encoding='utf-8')
+    plot_speed(base, t, duty, f0, att, med, ev, offs, duties, labels)
+    print('Plot:', base.name + ' speed.png')
+
+
+def plot_speed(base, t, duty, f0, att, med, ev, offs, duties, labels):
+    import matplotlib
+    matplotlib.use('Agg')
+    import matplotlib.pyplot as plt
+    plt.rcParams.update({'font.size': 11, 'axes.edgecolor': '#999999', 'axes.labelcolor': INK, 'xtick.color': INK,
+                         'ytick.color': INK, 'axes.titlelocation': 'left'})
+    fig, (a1, a2) = plt.subplots(2, 1, figsize=(13, 8.5), sharex=True, gridspec_kw=dict(height_ratios=[1, 1.7]))
+    for i, d in enumerate(duties):
+        s = duty == i
+        a1.plot(t[s], f0[s], '.', ms=2.5, color=C_DUTY[i % len(C_DUTY)],
+                label=f'{labels[i]}: f0 {d["f0"]:.1f} Hz with ANC off ({d["name"]})')
+    a1.set_ylabel('fan f0 (Hz)')
+    a1.legend(frameon=False, fontsize=9, loc='center right')
+    a1.set_title('Fan speed: duty from the 7-12 kHz level, f0 from its strongest line')
+    for k in SPEED_LINES:
+        lab = 'f0' if k == 1 else f'{k} f0'
+        c = C_TONE.get(lab, '#d9822b')
+        a2.plot(t, att[k], color=c, lw=0.5, alpha=0.3)
+        a2.plot(t, med[k], color=c, lw=1.6, label=lab)
+    for a, b in offs:
+        for ax in (a1, a2):
+            ax.axvspan(a, b, color='#e3e3e3', zorder=0)
+        a2.text(0.5 * (a + b), 0.98, 'output off', transform=a2.get_xaxis_transform(), ha='center', va='top',
+                fontsize=9, color='#555555')
+    for e in ev:
+        if e['kind'].startswith('duty'):
+            for ax in (a1, a2):
+                ax.axvline(e['t0'], color='#555555', lw=0.8, ls='--')
+            a1.text(e['t0'], 0.97, ' ' + e['kind'][5:], transform=a1.get_xaxis_transform(), va='top', fontsize=9)
+    a2.axhline(0, color='#888888', lw=0.8)
+    a2.grid(axis='y', color=GRID, lw=0.6)
+    a2.set_ylabel("attenuation re the duty's ANC off (dB)")
+    a2.set_xlabel('time from the ANC start (s); 0.5 s frames (thin), 1 s running median (thick)')
+    a2.set_title('Fan tones at the current speed')
+    a2.legend(frameon=False, fontsize=9, loc='lower right')
+    fig.tight_layout()
+    fig.savefig(str(base) + ' speed.png', dpi=90)
+    plt.close(fig)
+
+
 PICKUP_SEG_S = 0.2           # pickup: Hann segment, short enough to fit inside a wait-phase print freeze (~0.34 s)
 PICKUP_MARGIN_S = 0.03       # ... taken this far inside the freeze edges that print_freezes finds
 PICKUP_LINES = (1, 2, 3, 4, 5, 6, 12, 18)   # fan lines k f0
@@ -1636,6 +1882,12 @@ def main():
     k = sub.add_parser('track', help='second by second: fan f0 and tones, 7-12 kHz, total, frozen J17 L')
     k.add_argument('wav')
     k.add_argument('--step', type=float, default=1.0, help='seconds between the 1 s windows')
+    v = sub.add_parser('speed', help='fan speed changes: duty and f0 frame by frame, how fast each tone settles')
+    v.add_argument('wav', nargs='?')
+    v.add_argument('--ref', nargs='+', default=[], help='runs at the other duties: their wait phase is the ANC off')
+    v.add_argument('--sim', help='a tach_sim --save .npz instead of a run (FxNLMS measurements)')
+    v.add_argument('--windows', help='with --sim: "a-b,c-d" s of d (no ANC) per duty, the ANC start duty first')
+    v.add_argument('--signal', default='fw', help='with --sim: which simulated Err, e_<signal> (default fw)')
     u = sub.add_parser('pickup', help='fan lines inside vs outside the wait-phase print freezes: through the core '
                                       'or after the DAC')
     u.add_argument('wav')
@@ -1664,6 +1916,10 @@ def main():
         diag(a.wav)
     elif a.cmd == 'track':
         track(a.wav, a.step)
+    elif a.cmd == 'speed':
+        if (a.wav is None) == (a.sim is None) or (a.sim is not None and not a.windows):
+            sys.exit('speed: give a run (wav) or --sim NPZ with --windows')
+        speed(a.wav, a.ref, a.sim, a.windows, a.signal)
     elif a.cmd == 'pickup':
         pickup(a.wav, a.f0)
     elif a.cmd == 'listen':
