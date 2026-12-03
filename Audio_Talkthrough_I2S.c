@@ -148,7 +148,7 @@ to the terms of the associated Analog Devices License Agreement.
 
 /* ANC status line (APP_MODE_ANC), printed from main loop with the meters above every PEAK_METER_CALLBACKS:
  *   wait/run = ANC off for ANC_START_DELAY_S after boot (y = 0, anc_fxnlms.h), then on
- *   trip     = the divergence guard muted the speaker until reboot (ANC_TRIP_*, anc_fxnlms.h; see [ANC TRIP])
+ *   trip     = the divergence guard muted the speaker until SW3 or a reboot (ANC_TRIP_*, anc_fxnlms.h; see [ANC TRIP])
  *   t        = seconds since ANC started (negative while waiting: seconds to go)
  *   ref, err = rms of the raw Ref / Err core samples, dB re ADC full scale (20 log10 rms). Fan on, ANC off: compare
  *              with the 8/4 NI-9234 recordings converted to board units (100% duty about -44 / -63 dB)
@@ -2109,7 +2109,11 @@ int main(int argc, char *argv[])
 							   trip.seconds, 100.0f * trip.clip_frac, ANC_SAFE_OUTPUT_LIMIT, ANC_TRIP_TAU_S,
 							   trip.y_peak, trip.freq_hz);
 					}
+#if ANC_BUTTONS_ON
+					printf("[ANC TRIP] Speaker muted (y = 0), W frozen. Press SW3 to restart ANC (W = 0), or reboot.\n\n");
+#else
 					printf("[ANC TRIP] Speaker muted (y = 0), W frozen. Reboot to run ANC again.\n\n");
+#endif
 					fflush(stdout);
 #if ANC_DIAG_REPORT
 					Diag_Report();
