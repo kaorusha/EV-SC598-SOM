@@ -92,6 +92,54 @@ static bool  err_on_init = false;
 static float err_lim     = 1.0f;    // 10^(ANC_TRIP_ERR_DB / 10)，ANC_Init 算
 static volatile float trip_err = 0.0f;   // 判定當時 err_on / 基準
 
+// 發散保護之三 (anc_fxnlms.h 的 ANC_TRIP_LOW_*): 實際送出的 y 經 4 階 Butterworth 低通後的均方。
+// 低通每個取樣都跑 (關閉、淡出時輸入是 0)，平均只在輸出完全打開時累計
+#define ANC_LOW_SECTIONS 2
+static ANC_Biquad low_sos[ANC_LOW_SECTIONS];   // ANC_Init 由 ANC_TRIP_LOW_HZ 算 (low_design)
+static float low_s1[ANC_LOW_SECTIONS], low_s2[ANC_LOW_SECTIONS];
+static float low_avg = 0.0f;                   // 低通後 y 的均方，以 ANC_TRIP_TAU_S 平均
+static float low_lim = 1.0f;                   // 10^(ANC_TRIP_LOW_DBFS / 10)，ANC_Init 算
+static volatile float trip_low = 0.0f;         // 判定當時的 low_avg
+
+/** @brief 4 階 Butterworth 低通 = 兩節二階，雙線性轉換、在 ANC_TRIP_LOW_HZ 預扭曲 (與 scipy butter 相同)。
+ *         兩節的 Q 是 4 階 Butterworth 的極點: 1 / (2 cos(pi/8))、1 / (2 cos(3 pi/8)) */
+static void low_design(void)
+{
+    static const float q[ANC_LOW_SECTIONS] = {0.5411961f, 1.3065630f};
+    float w0 = 2.0f * 3.14159265f * ANC_TRIP_LOW_HZ / (float)ANC_CORE_FS;
+    float c  = cosf(w0);
+    float h  = sinf(0.5f * w0);
+    float one_minus_c = 2.0f * h * h;   // 1 - cos(w0)，w0 很小時比直接相減準
+    int k;
+    for (k = 0; k < ANC_LOW_SECTIONS; k++)
+    {
+        float alpha = sinf(w0) / (2.0f * q[k]);
+        float a0    = 1.0f + alpha;
+        low_sos[k].b0 = 0.5f * one_minus_c / a0;
+        low_sos[k].b1 = one_minus_c / a0;
+        low_sos[k].b2 = 0.5f * one_minus_c / a0;
+        low_sos[k].a1 = -2.0f * c / a0;
+        low_sos[k].a2 = (1.0f - alpha) / a0;
+        low_s1[k] = 0.0f;
+        low_s2[k] = 0.0f;
+    }
+}
+
+/** @brief 一個 48 kHz 核心取樣通過低通 (Transposed Direct Form II，與 anc_ref_band_filter 相同寫法) */
+static inline float low_filter(float x)
+{
+    int k;
+    for (k = 0; k < ANC_LOW_SECTIONS; k++)
+    {
+        const ANC_Biquad *c = &low_sos[k];
+        float y = c->b0 * x + low_s1[k];
+        low_s1[k] = c->b1 * x - c->a1 * y + low_s2[k];
+        low_s2[k] = c->b2 * x - c->a2 * y;
+        x = y;
+    }
+    return x;
+}
+
 // 喇叭輸出開關 (anc_fxnlms.h 的 ANC_SWITCH_FADE_MS / ANC_AUTO_OFF_S): out_req 由 ANC_Set_Output 或定時關閉寫入，
 // 其餘只在中斷裡改
 #define ANC_SWITCH_STEP (1000.0f / ((float)ANC_SWITCH_FADE_MS * (float)ANC_CORE_FS))   // 每個核心取樣的增益變化
@@ -158,6 +206,7 @@ static void anc_trip(ANC_Trip_Reason reason)
     trip_peak    = y_hold;
     trip_hz      = (zc_wt > 0.0f) ? (zc_avg / zc_wt) * (float)ANC_CORE_FS * 0.5f : 0.0f;
     trip_err     = (err_on_init && (err_ref > 0.0f)) ? err_on * err_ref_wt / err_ref : 0.0f;
+    trip_low     = low_avg;
     trip_reason  = reason;
 }
 
@@ -178,6 +227,7 @@ static void anc_restart(void)
     zc_wt         = 0.0f;
     y_hold        = 0.0f;
     y_neg         = false;
+    low_avg       = 0.0f;   // 低通本身照常延續 (它記錄的是實際送出的 y)
     out_gain      = 1.0f;
     quiet_samples = 0u;
     out_req       = true;
@@ -244,6 +294,10 @@ void ANC_Init(void)
     err_on_init  = false;
     err_lim      = powf(10.0f, 0.1f * ANC_TRIP_ERR_DB);
     trip_err     = 0.0f;
+    low_design();
+    low_avg      = 0.0f;
+    low_lim      = powf(10.0f, 0.1f * ANC_TRIP_LOW_DBFS);
+    trip_low     = 0.0f;
     wait_samples = ANC_START_DELAY_S * ANC_CORE_FS;
     run_samples  = 0u;
     st_samples   = 0u;
@@ -491,7 +545,8 @@ void ANC_Process_Block(const int *pRxBuf, int *pTxBuf, int count)
 
         // 4b. 發散保護 (anc_fxnlms.h 的 ANC_TRIP_*): ANC 啟動後追蹤截斷比例、過零率與 |y| 峰值；判定後 y 淡出到 0。
         //     只在輸出完全打開時累計 (關閉與淡入淡出期間 W 停住，平均值保留)
-        if ((trip_reason == ANC_TRIP_NONE) && (wait_samples == 0u) && on_req && (sw_gain >= 1.0f))
+        bool guard_on = (trip_reason == ANC_TRIP_NONE) && (wait_samples == 0u) && on_req && (sw_gain >= 1.0f);
+        if (guard_on)
         {
             bool neg = (y_n < 0.0f);
             clip_avg += ANC_TRIP_ALPHA * ((clipped ? 1.0f : 0.0f) - clip_avg);
@@ -549,6 +604,18 @@ void ANC_Process_Block(const int *pRxBuf, int *pTxBuf, int count)
         {
             err_ref    += ANC_ERR_REF_ALPHA * (e2_band - err_ref);
             err_ref_wt += ANC_ERR_REF_ALPHA * (1.0f - err_ref_wt);
+        }
+
+        // 4e. 發散保護之三 (anc_fxnlms.h 的 ANC_TRIP_LOW_*): 實際送出的 y 經低通後的均方。低通每個取樣都跑，
+        //     平均和 4b 一樣只在輸出完全打開時累計；超過門檻就判定，下一個取樣起淡出
+        float y_low = low_filter(y_n);
+        if (guard_on && (trip_reason == ANC_TRIP_NONE))
+        {
+            low_avg += ANC_TRIP_ALPHA * (y_low * y_low - low_avg);
+            if (low_avg > low_lim)
+            {
+                anc_trip(ANC_TRIP_LOW);
+            }
         }
 
         // 5. 雙鏡像更新抗噪輸出歷史 (寫入限幅、乘過保護與開關增益後實際送出的 y_n)
@@ -680,6 +747,7 @@ bool ANC_Get_Trip(ANC_Trip *t)
     t->y_peak    = trip_peak;
     t->freq_hz   = trip_hz;
     t->err_db    = (trip_err > 0.0f) ? 10.0f * log10f(trip_err) : -99.0f;
+    t->low_dbfs  = (trip_low > 0.0f) ? 10.0f * log10f(trip_low) : -199.0f;
     return true;
 }
 

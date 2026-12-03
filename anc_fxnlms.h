@@ -102,6 +102,18 @@
 #define ANC_TRIP_ERR_TAU_S      1.0f
 #define ANC_TRIP_ERR_REF_TAU_S  2.0f
 
+// 發散保護之三。2026-12-02 加，因為上面兩項都沒看到一次低頻發散:
+// 2026-12-02 17:31 風扇從 100% 降到 50% duty (μ 0.02、W 在 100% 學過)，約 1 s 後 ANC 在 150-300 Hz (峰 190 Hz，
+// Ŝ 的共振附近: Ŝ 在 190 Hz -30.9 dB、596 Hz -46.8 dB) 大力推喇叭 36 s，y 約 -8 dBFS rms，直到按 SW3 把 W 歸零。
+// 帶內誤差麥一直低於 100% 時學的基準，防飽和讓樣本不削波，所以都沒判定。同樣的流程重跑一次沒有發生；
+// 12/01 μ 0.01 的兩次也沒有。
+// 做法: 實際送出的 y 經 4 階 Butterworth 低通 (ANC_TRIP_LOW_HZ)，均方以 ANC_TRIP_TAU_S 平均，超過 ANC_TRIP_LOW_DBFS
+// 就判定。和轉速、基準無關。
+// 參考值 (同樣的低通，ANC_DIAG 快照): 正常 ANC 時 -54 到 -62 dBFS (2026-11-18 到 12-02 的 7 個，100%、50% duty)；
+// 那次發散約 -10 dBFS。100% 的 596 Hz 經低通少 38 dB (y 0.3 也只到 -51 dBFS)，190 Hz 少 2.2 dB。
+#define ANC_TRIP_LOW_HZ         200.0f
+#define ANC_TRIP_LOW_DBFS       -30.0f
+
 // 喇叭輸出開關 (ANC_Set_Output；按鍵與 ANC_AUTO_OFF_S 都經過它):
 //   - 關: y 在 ANC_SWITCH_FADE_MS 內線性淡出到 0，之後不再算 W 的卷積
 //   - 開: 用停住的 W 淡入，已收斂的音調馬上消掉，不必重新收斂
@@ -128,7 +140,8 @@ typedef enum
     ANC_TRIP_NONE = 0,
     ANC_TRIP_CLIP,      // 持續截斷
     ANC_TRIP_NAN,       // y 變成 NaN (W 已經壞了)
-    ANC_TRIP_ERR        // 參考帶通內的誤差麥比喇叭沒出聲時大 ANC_TRIP_ERR_DB
+    ANC_TRIP_ERR,       // 參考帶通內的誤差麥比喇叭沒出聲時大 ANC_TRIP_ERR_DB
+    ANC_TRIP_LOW        // 送出的 y 在 ANC_TRIP_LOW_HZ 以下超過 ANC_TRIP_LOW_DBFS
 } ANC_Trip_Reason;
 
 // 判定發散當時的數值 (ANC_Get_Trip)
@@ -140,6 +153,7 @@ typedef struct
     float y_peak;       // 限幅前 |y| 的峰值 (以 ANC_TRIP_TAU_S 衰減)
     float freq_hz;      // 限幅前 y 的過零率換算的頻率 (發散時 y 幾乎是單音)
     float err_db;       // 參考帶通內的誤差麥比喇叭沒出聲時大幾 dB (ANC_TRIP_ERR 的判定量；-99 = 還沒有基準)
+    float low_dbfs;     // 送出的 y 在 ANC_TRIP_LOW_HZ 以下的均方，dBFS (ANC_TRIP_LOW 的判定量)
 } ANC_Trip;
 
 // TDM4 雙端子獨立輸出 (Slot 0,1 -> J18 喇叭端子; Slot 2,3 -> J4/J17 電腦/NI-9234 監聽端子, J4 = J17 經耳機放大):

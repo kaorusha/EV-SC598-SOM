@@ -1914,9 +1914,11 @@ int main(int argc, char *argv[])
 		printf(">>> Output limit %g kept by scaling W down (anti-windup: no clipping, W does not grow past it)\n",
 			   ANC_SAFE_OUTPUT_LIMIT);
 #endif
-		printf(">>> Divergence guard: speaker muted if over %.0f%% of samples clip (%.2f s average) or the Err in the"
-			   " ref band gets %.1f dB louder than with the speaker off (%.1f s average)\n",
-			   100.0f * ANC_TRIP_CLIP_FRACTION, ANC_TRIP_TAU_S, ANC_TRIP_ERR_DB, ANC_TRIP_ERR_TAU_S);
+		printf(">>> Divergence guard: speaker muted if over %.0f%% of samples clip (%.2f s average), the Err in the"
+			   " ref band gets %.1f dB louder than with the speaker off (%.1f s average), or y below %.0f Hz gets over"
+			   " %.0f dBFS (%.2f s average)\n",
+			   100.0f * ANC_TRIP_CLIP_FRACTION, ANC_TRIP_TAU_S, ANC_TRIP_ERR_DB, ANC_TRIP_ERR_TAU_S,
+			   ANC_TRIP_LOW_HZ, ANC_TRIP_LOW_DBFS, ANC_TRIP_TAU_S);
 #if (ANC_PRINTS_AFTER_START == 0)
 		printf(">>> No status prints while ANC runs (JTAG printf would freeze the output), back after a trip\n");
 #endif
@@ -2092,6 +2094,13 @@ int main(int argc, char *argv[])
 						printf("\n[ANC TRIP] Diverged %.1f s after ANC started: Err in the ref band %.1f dB louder than with"
 							   " the speaker off (%.1f s average), y before the limit up to %.2f, about %.0f Hz.\n",
 							   trip.seconds, trip.err_db, ANC_TRIP_ERR_TAU_S, trip.y_peak, trip.freq_hz);
+					}
+					else if (trip.reason == ANC_TRIP_LOW)
+					{
+						printf("\n[ANC TRIP] Diverged %.1f s after ANC started: y below %.0f Hz at %.1f dBFS (limit %.0f,"
+							   " %.2f s average), y before the limit up to %.2f, about %.0f Hz.\n",
+							   trip.seconds, ANC_TRIP_LOW_HZ, trip.low_dbfs, ANC_TRIP_LOW_DBFS, ANC_TRIP_TAU_S,
+							   trip.y_peak, trip.freq_hz);
 					}
 					else
 					{
