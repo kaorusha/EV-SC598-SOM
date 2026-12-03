@@ -57,6 +57,9 @@ static ANC_Rate_State dec_err, dec_ref, int_y;
 
 // 迴路內參考帶通 (anc_ref_band.h)
 static ANC_Ref_Band_State ref_band;
+#if ANC_UPDATE_BAND_ON
+static ANC_Ref_Band_State xf_band;   // x' 經同一個帶通，只給 W 的更新 (anc_fxnlms.h 的 ANC_UPDATE_BAND)
+#endif
 
 // 延遲啟動: wait_samples 數到 0 之前 y = 0、W 不更新 (中斷裡遞減，main loop 經 ANC_Get_Status 讀)
 static volatile uint32_t wait_samples = 0u;
@@ -288,6 +291,9 @@ void ANC_Init(void)
     anc_rate_reset(&int_y);
     anc_ref_band_reset(&ref_band);
     anc_ref_band_reset(&err_band);
+#if ANC_UPDATE_BAND_ON
+    anc_ref_band_reset(&xf_band);
+#endif
     err_ref      = 0.0f;
     err_ref_wt   = 0.0f;
     err_on       = 0.0f;
@@ -450,10 +456,10 @@ void ANC_Process_Block(const int *pRxBuf, int *pTxBuf, int count)
         float f_leak  = fir_conv_2048(f_hat_rev, py_oldest);
         float u_hat_n = x_n - f_leak;
 #if (ANC_REF_BAND != ANC_REF_BAND_NONE)
-        // 2b. 迴路內參考帶通 (anc_ref_band.h): 只讓要消的音調進 W 與 Ŝ，誤差麥不濾波
+        // 2b. 迴路內參考帶通 (anc_ref_band.h): 只讓要消的音調進 W 與 Ŝ (誤差麥見 2c)
         u_hat_n = anc_ref_band_filter(&ref_band, u_hat_n);
 #endif
-        // 2c. 誤差麥經同一個參考帶通，只給發散保護之二 (4b、4d) 用，不進 W 的更新
+        // 2c. 誤差麥經同一個參考帶通，給發散保護之二 (4b、4d) 和 W 的更新 (7.，ANC_UPDATE_BAND) 用
 #if (ANC_REF_BAND != ANC_REF_BAND_NONE)
         float e_band = anc_ref_band_filter(&err_band, d_n);
 #else
@@ -625,17 +631,26 @@ void ANC_Process_Block(const int *pRxBuf, int *pTxBuf, int count)
 
         // 6. 【次級路徑濾波】計算濾波參考訊號 x'(n) = Ŝ * X
         float x_prime_n = fir_conv_2048(s_hat_rev, px - (ANC_S_TAPS - 1));
+#if ANC_UPDATE_BAND_ON
+        // 6b. x' 再經同一個參考帶通 (anc_fxnlms.h 的 ANC_UPDATE_BAND)，和 7. 的 e 一致。每個取樣都跑 (等待期間也是)
+        x_prime_n = anc_ref_band_filter(&xf_band, x_prime_n);
+#endif
         x_filt_history[anc_buf_idx] = x_prime_n;
         x_filt_history[anc_buf_idx + ANC_X_HIST_SIZE] = x_prime_n;
 
-        // 7. 誤差訊號
+        // 7. 誤差訊號。ANC_UPDATE_BAND: 用 2c 帶通後的誤差麥，W 只往降低帶通內誤差的方向更新
+#if ANC_UPDATE_BAND_ON
+        float e_n = e_band;
+#else
         float e_n = d_n;
+#endif
 
-        // 8. 功率追蹤: IIR 平滑的 x' 短期平均功率 (等待期間照常更新，ANC 啟動時已收斂)
+        // 8. 功率追蹤: IIR 平滑的 x' 短期平均功率 (等待期間照常更新，ANC 啟動時已收斂)。ANC_UPDATE_BAND 時是帶通後的 x'
         px_power = ANC_PWR_SMOOTH_ALPHA * px_power + ANC_PWR_SMOOTH_BETA * (x_prime_n * x_prime_n);
 
         // 9. NLMS 權重更新，梯度下降: e = d + S*y，e 對 w 的梯度是 x'，所以
         //    w -= mu * e * x' / (ANC_W_TAPS * Px' + eps)
+        //    ANC_UPDATE_BAND: e、x' 都經過同一個帶通 BP，BP*e 對 w 的梯度就是 BP*x'
         //    (舊版是 w += ...，y 送出時又不反相，等於往誤差變大的方向更新；Ŝ 與 S 同極性，負號必須在這裡)
         //    漏洩累積後每 ANC_LEAK_INTERVAL 個取樣統一套用，防止阻帶發散
         if (wait_samples == 0u)

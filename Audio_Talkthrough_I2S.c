@@ -1904,6 +1904,9 @@ int main(int argc, char *argv[])
 		printf(">>> MODE: ANC (FxNLMS, 48 kHz core, codec 192 kHz)\n");
 		printf(">>> Ref band %s, mu %g, eps %g, clamp %g; ANC starts %u s after boot\n",
 			   ANC_REF_BAND_NAME, ANC_MU, ANC_EPSILON, ANC_SAFE_OUTPUT_LIMIT, ANC_START_DELAY_S);
+#if ANC_UPDATE_BAND_ON
+		printf(">>> W update sees only that band: Err and x' go through the same band-pass first\n");
+#endif
 #if ANC_PATHS_FROM_HOST_ON
 		printf(">>> S-hat: %s%s%s\n", g_PathLoadedS ? ANC_PATH_FILE_S : "compiled-in second_path.h",
 			   g_PathLoadedS ? ": " : "", g_PathNoteS);
