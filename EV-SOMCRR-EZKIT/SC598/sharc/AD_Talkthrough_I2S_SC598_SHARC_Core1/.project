@@ -75,6 +75,16 @@
 			<locationURI>PARENT-4-PROJECT_LOC/anc_fxnlms.h</locationURI>
 		</link>
 		<link>
+			<name>src/anc_tach.c</name>
+			<type>1</type>
+			<locationURI>PARENT-4-PROJECT_LOC/anc_tach.c</locationURI>
+		</link>
+		<link>
+			<name>src/anc_tach.h</name>
+			<type>1</type>
+			<locationURI>PARENT-4-PROJECT_LOC/anc_tach.h</locationURI>
+		</link>
+		<link>
 			<name>system/SoftConfig_EV_SOMCRR_EZKIT_ADAU_Reset.c</name>
 			<type>1</type>
 			<locationURI>PARENT-4-PROJECT_LOC/SoftConfig_EV_SOMCRR_EZKIT_ADAU_Reset.c</locationURI>

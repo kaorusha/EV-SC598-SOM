@@ -9,6 +9,8 @@ obj/
 # Output of the PathMeasure build configuration (Release + APP_MODE=APP_MODE_PATH_MEASURE, for tools/pathmeas.py);
 # CCES puts its own .gitignore in it
 PathMeasure/
+# Output of the Tach build configuration (Release + ANC_TACH=1, the fan tach reference, anc_tach.h)
+Tach/
 
 # CCES compiled executables, loader files and object files
 *.dxe

@@ -2,6 +2,9 @@
 #include <stddef.h>
 #include "anc_fxnlms.h"
 #include "anc_ref_band.h"
+#if ANC_TACH
+#include "anc_tach.h"
+#endif
 
 // 卷積函式固定 2048 次迴圈，路徑長度改變時必須同步修改
 #if (ANC_S_TAPS != 2048) || (ANC_F_TAPS != 2048) || (ANC_W_TAPS != 2048)
@@ -172,11 +175,16 @@ static void diag_store(void)
     ANC_Diag_Rec *r = &diag_hist[diag_hist_n % ANC_DIAG_HIST];
     float n = (dg_n > 0u) ? (float)dg_n : 1.0f;
     float w2 = 0.0f;
+#if ANC_TACH
+    w2    = anc_tach_w2();
+    r->f0 = anc_tach_f0();
+#else
     int j;
     for (j = 0; j < ANC_W_TAPS; j++)
     {
         w2 += w_coeffs[j] * w_coeffs[j];
     }
+#endif
     r->t     = (float)run_samples / (float)ANC_CORE_FS;
     r->y_pk  = dg_ypk;
     r->clip  = (float)dg_clip / n;
@@ -222,6 +230,9 @@ static void anc_restart(void)
     {
         w_coeffs[i] = 0.0f;
     }
+#if ANC_TACH
+    anc_tach_restart();   // tach 的各階權重也歸零
+#endif
     leak_acc      = 1.0f;
     leak_count    = 0;
     run_samples   = 0u;
@@ -268,6 +279,9 @@ void ANC_Init(void)
     {
         s_hat_rev[i] = SECOND_PATH[ANC_S_TAPS - 1 - i];
     }
+#if ANC_TACH
+    anc_tach_init(SECOND_PATH);   // tach 的狀態，和編進來的 Ŝ 的雜湊 (步長表要相符)
+#endif
     for (i = 0; i < ANC_F_TAPS; i++)
     {
         f_hat_rev[i] = FEEDBACK_PATH[ANC_F_TAPS - 1 - i];
@@ -352,6 +366,9 @@ void ANC_Set_Paths(const float *s_hat, const float *f_hat)
         {
             s_hat_rev[i] = s_hat[ANC_S_TAPS - 1 - i];
         }
+#if ANC_TACH
+        anc_tach_set_s_hat(s_hat);   // 換了 Ŝ: 不是用它算的步長表作廢
+#endif
     }
     if (f_hat != NULL)
     {
@@ -449,7 +466,12 @@ void ANC_Process_Block(const int *pRxBuf, int *pTxBuf, int count)
             d_n = anc_rate_filter(&dec_err, (float)pf[0] * (1.0f / 2147483648.0f)); // 誤差麥克風 (Error Mic，Slot 0)
             x_n = anc_rate_filter(&dec_ref, (float)pf[1] * (1.0f / 2147483648.0f)); // 參考麥克風 (Reference Mic，Slot 1)
         }
+#if ANC_TACH
+        // 1b. tach (anc_tach.h 的 ANC_TACH_SLOT): 這 ANC_DECIM 個 192 kHz frame 裡的上升緣 -> 轉速與轉子角度
+        anc_tach_frames(&pRxBuf[i]);
+#endif
 
+#if !ANC_TACH   // 2.-3. 只給參考麥的 FxNLMS: tach 版沒有回授中和、參考帶通和 W
         // 2. 【反饋中和 (Feedback Neutralization)】 f_leak = F̂ * y，從 y(n-1) 往回 2048 點
         int k_y = (y_buf_idx > 0) ? (y_buf_idx - 1) : (ANC_Y_HIST_SIZE - 1);
         const float *py_oldest = &y_history[k_y + ANC_Y_HIST_SIZE - (ANC_F_TAPS - 1)];
@@ -459,6 +481,7 @@ void ANC_Process_Block(const int *pRxBuf, int *pTxBuf, int count)
         // 2b. 迴路內參考帶通 (anc_ref_band.h): 只讓要消的音調進 W 與 Ŝ (誤差麥見 2c)
         u_hat_n = anc_ref_band_filter(&ref_band, u_hat_n);
 #endif
+#endif
         // 2c. 誤差麥經同一個參考帶通，給發散保護之二 (4b、4d) 和 W 的更新 (7.，ANC_UPDATE_BAND) 用
 #if (ANC_REF_BAND != ANC_REF_BAND_NONE)
         float e_band = anc_ref_band_filter(&err_band, d_n);
@@ -467,9 +490,11 @@ void ANC_Process_Block(const int *pRxBuf, int *pTxBuf, int count)
 #endif
         float e2_band = e_band * e_band;
 
+#if !ANC_TACH
         // 3. 雙鏡像更新參考訊號歷史緩衝區
         x_history[anc_buf_idx] = u_hat_n;
         x_history[anc_buf_idx + ANC_X_HIST_SIZE] = u_hat_n;
+#endif
 
         // 3b. 喇叭輸出開關的切換 (ANC_Set_Output / ANC_AUTO_OFF_S)。這個取樣一律用 on_req，main loop 中途改寫也一致
         bool on_req = out_req;
@@ -487,9 +512,15 @@ void ANC_Process_Block(const int *pRxBuf, int *pTxBuf, int count)
         }
 
         // 4. 【抗噪波卷積】y(n) = W * X。發散保護淡出完，或開關關上且淡出完，y = 0 (不必算)
-        const float *px = &x_history[anc_buf_idx + ANC_X_HIST_SIZE]; // 指向 x(n)
         bool live = (out_gain > 0.0f) && (on_req || (sw_gain > 0.0f));
+#if ANC_TACH
+        //    tach 版: y = sum_k Re(w_k exp(j k phi)) (anc_tach.c)。每個取樣都要呼叫: 失鎖判斷、各階淡入淡出
+        float y_n = anc_tach_output();
+        if (!live) y_n = 0.0f;
+#else
+        const float *px = &x_history[anc_buf_idx + ANC_X_HIST_SIZE]; // 指向 x(n)
         float y_n = live ? fir_conv_2048(w_coeffs, px - (ANC_W_TAPS - 1)) : 0.0f;
+#endif
 
         // [P0 修正]: 必須先限幅，才能寫入反饋歷史。否則估計的反饋波形與實際喇叭播出的波形會產生致命偏差！
         if (y_n != y_n)   // NaN 熔斷保護: W 已經壞了，交給發散保護
@@ -502,8 +533,13 @@ void ANC_Process_Block(const int *pRxBuf, int *pTxBuf, int count)
         {
             uint32_t j = diag_snap_idx;
             diag_snap[0u * ANC_DIAG_SNAP + j] = x_n;       // 參考麥 (回授中和前)
+#if ANC_TACH
+            diag_snap[1u * ANC_DIAG_SNAP + j] = anc_tach_input();   // tach 輸入 (Slot 3)
+            diag_snap[2u * ANC_DIAG_SNAP + j] = anc_tach_angle();   // 轉子角度 (圈，0..1)
+#else
             diag_snap[1u * ANC_DIAG_SNAP + j] = f_leak;    // 回授估計 F̂y
             diag_snap[2u * ANC_DIAG_SNAP + j] = u_hat_n;   // 帶通後、送進 W 的參考
+#endif
             diag_snap[3u * ANC_DIAG_SNAP + j] = y_n;       // 限幅前的 y
             diag_snap[4u * ANC_DIAG_SNAP + j] = d_n;       // 誤差麥
             diag_snap_idx = (j + 1u < ANC_DIAG_SNAP) ? (j + 1u) : 0u;
@@ -521,9 +557,13 @@ void ANC_Process_Block(const int *pRxBuf, int *pTxBuf, int count)
             && (y_abs > ANC_SAFE_OUTPUT_LIMIT))
         {
             float g = ANC_SAFE_OUTPUT_LIMIT / y_abs;
+#if ANC_TACH
+            anc_tach_scale(g);
+#else
             lms_leak_2048(w_coeffs, leak_acc * g);
             leak_acc   = 1.0f;
             leak_count = 0;
+#endif
             y_n *= g;
             rescaled = true;
         }
@@ -541,8 +581,15 @@ void ANC_Process_Block(const int *pRxBuf, int *pTxBuf, int count)
             if (clipped || rescaled) dg_clip++;   // 到限幅的取樣: 截斷或防飽和縮放
             if (y_abs > dg_ypk) dg_ypk = y_abs;
             dg_x  += x_n * x_n;
+#if ANC_TACH
+            {
+                float tin = anc_tach_input();
+                dg_fy += tin * tin;   // tach 輸入；u 不用，留 0
+            }
+#else
             dg_fy += f_leak * f_leak;
             dg_u  += u_hat_n * u_hat_n;
+#endif
             dg_y  += y_n * y_n;   // 限幅後
             dg_e  += d_n * d_n;
             if (dg_n >= ANC_DIAG_TICK) diag_store();
@@ -624,6 +671,7 @@ void ANC_Process_Block(const int *pRxBuf, int *pTxBuf, int count)
             }
         }
 
+#if !ANC_TACH   // 5.-6. 只給參考麥的 FxNLMS: 回授中和用的 y 歷史、x'
         // 5. 雙鏡像更新抗噪輸出歷史 (寫入限幅、乘過保護與開關增益後實際送出的 y_n)
         y_history[y_buf_idx] = y_n;
         y_history[y_buf_idx + ANC_Y_HIST_SIZE] = y_n;
@@ -637,8 +685,10 @@ void ANC_Process_Block(const int *pRxBuf, int *pTxBuf, int count)
 #endif
         x_filt_history[anc_buf_idx] = x_prime_n;
         x_filt_history[anc_buf_idx + ANC_X_HIST_SIZE] = x_prime_n;
+#endif
 
         // 7. 誤差訊號。ANC_UPDATE_BAND: 用 2c 帶通後的誤差麥，W 只往降低帶通內誤差的方向更新
+        //    tach 版不經帶通 (ANC_UPDATE_BAND_ON 是 0): 窄頻更新本身只對 k f0 解調，帶通只會在那裡多加相位
 #if ANC_UPDATE_BAND_ON
         float e_n = e_band;
 #else
@@ -646,7 +696,9 @@ void ANC_Process_Block(const int *pRxBuf, int *pTxBuf, int count)
 #endif
 
         // 8. 功率追蹤: IIR 平滑的 x' 短期平均功率 (等待期間照常更新，ANC 啟動時已收斂)。ANC_UPDATE_BAND 時是帶通後的 x'
+#if !ANC_TACH
         px_power = ANC_PWR_SMOOTH_ALPHA * px_power + ANC_PWR_SMOOTH_BETA * (x_prime_n * x_prime_n);
+#endif
 
         // 9. NLMS 權重更新，梯度下降: e = d + S*y，e 對 w 的梯度是 x'，所以
         //    w -= mu * e * x' / (ANC_W_TAPS * Px' + eps)
@@ -658,6 +710,9 @@ void ANC_Process_Block(const int *pRxBuf, int *pTxBuf, int count)
             // 判定發散後 W 停住，保留當時的值；輸出關閉與淡入淡出期間也停住 (誤差麥聽不到完整的輸出)
             if ((trip_reason == ANC_TRIP_NONE) && on_req && (sw_gain >= 1.0f))
             {
+#if ANC_TACH
+                anc_tach_update(e_n);   // tach 版: 各階 w_k -= e C_k exp(-j k phi)，漏洩也在裡面 (anc_tach.c)
+#else
                 float p_eff = px_power * (float)ANC_W_TAPS + ANC_EPSILON;
                 float grad_step = -(ANC_MU / p_eff) * e_n;
                 const float *pxf = &x_filt_history[anc_buf_idx + ANC_X_HIST_SIZE]; // 指向 x'(n)
@@ -669,6 +724,7 @@ void ANC_Process_Block(const int *pRxBuf, int *pTxBuf, int count)
                     leak_acc   = 1.0f;
                     leak_count = 0;
                 }
+#endif
             }
             if (run_samples != 0xFFFFFFFFu) run_samples++;
 #if (ANC_AUTO_OFF_S > 0u)
@@ -723,7 +779,9 @@ void ANC_Get_Status(ANC_Status *st)
 {
     uint32_t n = st_samples;
     float w2 = 0.0f;
+#if !ANC_TACH
     int j;
+#endif
 
     st->samples = n;
     st->clipped = st_clipped;
@@ -741,11 +799,16 @@ void ANC_Get_Status(ANC_Status *st)
     st->output_on = out_req;
     st->seconds = st->running ? (float)run_samples / (float)ANC_CORE_FS
                               : -(float)wait_samples / (float)ANC_CORE_FS;
+#if ANC_TACH
+    st->p_x     = 0.0f;   // tach 版沒有 x'
+    w2          = anc_tach_w2();
+#else
     st->p_x     = px_power * (float)ANC_W_TAPS;
     for (j = 0; j < ANC_W_TAPS; j++)
     {
         w2 += w_coeffs[j] * w_coeffs[j];
     }
+#endif
     st->w_energy = w2;
 }
 

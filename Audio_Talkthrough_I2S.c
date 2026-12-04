@@ -26,6 +26,9 @@ to the terms of the associated Analog Devices License Agreement.
 #include <SRU.h>
 #include "Audio_Talkthrough_I2S.h"
 #include "anc_fxnlms.h"
+#if ANC_TACH
+#include "anc_tach.h"
+#endif
 #define DO_CYCLE_COUNTS  /* enable START/STOP_CYCLE_COUNT macros (only used when ENABLE_CYCLE_METER = 1) */
 #include <cycle_count.h>
 
@@ -156,6 +159,10 @@ to the terms of the associated Analog Devices License Agreement.
  *              ANC_EPSILON should have
  *   y_pk     = max |y| before the clamp; clip = samples clamped at ANC_SAFE_OUTPUT_LIMIT / samples
  *   W2       = sum of w^2; growing without bound = diverging
+ *   [TACH]   = tach build only (ANC_TACH, anc_tach.h), printed in the same call as [ANC] (each JTAG printf call
+ *              halts the core, and anc_labtest finds the ANC start from those halts): lock state, f0 from the
+ *              tach (Hz, rpm), the tach square's half peak-to-peak (dBFS), rising edges since boot, lock losses,
+ *              edges rejected as noise, fan orders on now. In the tach build Px' is 0 and W2 is sum |w_k|^2
  * JTAG printf halts the core, and the SPORT DMA replays its last buffers meanwhile. So once ANC runs, every print
  * freezes the output (a DC level or a buzz: 0.5 s for the two [ANC TRIP] lines, J18 R recording 2026-11-17), stops W
  * adapting and clicks when the core resumes. After ANC starts, all periodic prints (meters included) stop after
@@ -196,6 +203,11 @@ to the terms of the associated Analog Devices License Agreement.
 #define ANC_PATHS_FROM_HOST_ON  (ANC_PATHS_FROM_HOST && (APP_MODE == APP_MODE_ANC))
 #define ANC_PATH_FILE_S         "measurements/anc_paths/second_path.bin"
 #define ANC_PATH_FILE_F         "measurements/anc_paths/feedback_path.bin"
+/* Tach build (ANC_TACH in anc_fxnlms.h, CCES configuration Tach): the step table that tools/tach_table.py made for
+ * the S-hat in use (format in anc_tach.h), read over JTAG right after the paths. Without a table that matches the
+ * S-hat the tach build keeps the speaker output at 0, and the banner says why. Needs ANC_PATHS_FROM_HOST. */
+#define ANC_TACH_ON             (ANC_TACH && (APP_MODE == APP_MODE_ANC))
+#define ANC_TACH_TABLE_FILE     "measurements/anc_paths/tach_table.bin"
 #define BTN_OUTPUT_PORT         H      /* SW4 (PB2): PH_00 */
 #define BTN_OUTPUT_PIN          0
 #define BTN_RESTART_PORT        D      /* SW3 (PB1): PD_00 */
@@ -556,8 +568,66 @@ static void Load_Paths(void)
 	g_PathLoadedF = Load_Path_File(ANC_PATH_FILE_F, 1u, g_PathF, ANC_F_TAPS, g_PathNoteF);
 	ANC_Set_Paths(g_PathLoadedS ? g_PathS : NULL, g_PathLoadedF ? g_PathF : NULL);
 }
+
+#if ANC_TACH_ON
+static ANC_Tach_Table_Result g_TachTable = ANC_TACH_TABLE_NONE;
+
+static uint32_t Tach_Read(void *dst, uint32_t bytes, void *ctx)
+{
+	return (uint32_t)fread(dst, 1u, bytes, (FILE *)ctx);
+}
+
+/* The tach step table (ANC_TACH_TABLE_FILE). After Load_Paths: it must be made for the S-hat in use */
+static void Load_Tach_Table(void)
+{
+	FILE *fp = fopen(Host_Path(ANC_TACH_TABLE_FILE), "rb");
+	if (fp == NULL)
+	{
+		g_TachTable = ANC_TACH_TABLE_NONE;
+		return;
+	}
+	g_TachTable = ANC_Tach_Load_Table(Tach_Read, fp);
+	fclose(fp);
+}
+#endif
 #endif
 
+#if ANC_TACH_ON
+/* Banner line of the tach step table: what it holds, or why the tach build keeps the output at 0 */
+static void Tach_Banner(void)
+{
+#if ANC_PATHS_FROM_HOST_ON
+	ANC_Tach_Table_Info ti;
+	if ((g_TachTable == ANC_TACH_TABLE_OK) && ANC_Tach_Get_Table(&ti))
+	{
+		char ord[64];
+		size_t n = 0u;
+		uint32_t j;
+		ord[0] = '\0';
+		for (j = 0u; (j < ti.n_orders) && (n + 8u < sizeof(ord)); j++)
+		{
+			n += (size_t)snprintf(ord + n, sizeof(ord) - n, "%s%u", (j > 0u) ? ", " : "", (unsigned)ti.orders[j]);
+		}
+		printf(">>> Tach step table %s (%s): orders %s, f0 %.0f-%.0f Hz, an order on while k f0 is in %.0f-%.0f Hz, "
+			   "tau %.0f ms, at most %.1f dB amplification\n", ANC_TACH_TABLE_FILE, ti.note, ord, ti.f0_first,
+			   ti.f0_last, ti.band_lo, ti.band_hi, 1e3f * ti.tau, ti.max_db);
+		return;
+	}
+	printf(">>> Tach step table %s: %s. THE SPEAKER OUTPUT STAYS 0: run python tools/tach_table.py, then reload\n",
+		   ANC_TACH_TABLE_FILE, (g_TachTable == ANC_TACH_TABLE_NONE) ? "not found" : ANC_Tach_Table_Text(g_TachTable));
+#else
+	printf(">>> Tach step table: none (ANC_PATHS_FROM_HOST is 0). THE SPEAKER OUTPUT STAYS 0\n");
+#endif
+}
+#endif
+
+#if ANC_DIAG_REPORT && ANC_TACH_ON
+#define DIAG_F0_FMT             " f0=%.2f"   /* tach build: the tach f0 ends each [DIAG] line */
+#define DIAG_F0_ARG             , r->f0
+#else
+#define DIAG_F0_FMT             ""
+#define DIAG_F0_ARG
+#endif
 #if ANC_DIAG_REPORT
 /* Divergence diagnostics (ANC_DIAG, anc_fxnlms.h), once after a trip or the timed switch-off (ANC_AUTO_OFF_S). The
  * output is 0 by then, so the JTAG halts of printf and the file write are silent. The status history goes to the
@@ -584,16 +654,22 @@ static void Diag_Report(void)
 		iosize = 8192u;
 		iobuf = (char *)malloc(iosize);
 	}
+#if ANC_TACH_ON
+	printf("[DIAG] status every %u ms up to the trip or switch-off, dB re full scale: x = Ref (not used), Fy = tach "
+		   "input, u = 0 (not used), y = after the clamp, e = Err; f0 = tach (Hz)\n", ANC_DIAG_TICK_MS);
+#else
 	printf("[DIAG] status every %u ms up to the trip or switch-off, dB re full scale: x = Ref, Fy = feedback estimate, "
 		   "u = into W, y = after the clamp, e = Err\n", ANC_DIAG_TICK_MS);
+#endif
 	for (i = (n > ANC_DIAG_HIST) ? (n - ANC_DIAG_HIST) : 0u; i < n; i++)
 	{
 		const ANC_Diag_Rec *r = &ring[i % ANC_DIAG_HIST];
 		int k = snprintf(line, sizeof(line),
-						 "[DIAG] t=%6.2f y_pk=%6.3f clip=%4.2f x=%6.1f Fy=%6.1f u=%6.1f y=%6.1f e=%6.1f W2=%.3e\n",
+						 "[DIAG] t=%6.2f y_pk=%6.3f clip=%4.2f x=%6.1f Fy=%6.1f u=%6.1f y=%6.1f e=%6.1f W2=%.3e"
+						 DIAG_F0_FMT "\n",
 						 r->t, r->y_pk, r->clip, 10.0f * log10f(r->x_ms + 1e-30f), 10.0f * log10f(r->fy_ms + 1e-30f),
 						 10.0f * log10f(r->u_ms + 1e-30f), 10.0f * log10f(r->y_ms + 1e-30f),
-						 10.0f * log10f(r->e_ms + 1e-30f), r->w2);
+						 10.0f * log10f(r->e_ms + 1e-30f), r->w2 DIAG_F0_ARG);
 		if ((hist != NULL) && (k > 0) && (hlen + (size_t)k < hcap))
 		{
 			memcpy(hist + hlen, line, (size_t)k);
@@ -628,7 +704,12 @@ static void Diag_Report(void)
 	}
 	fprintf(fp, "# ANC_DIAG snapshot: the last %u ANC core samples (48 kHz) before the divergence trip or the "
 			"timed switch-off\n", ns);
+#if ANC_TACH_ON
+	fprintf(fp, "# columns: x (Ref), tach input (slot 3), rotor angle (revolutions), y (before the clamp), e (Err); "
+			"full scale = 1\n");
+#else
 	fprintf(fp, "# columns: x (Ref), Fy (feedback estimate), u (into W), y (before the clamp), e (Err); full scale = 1\n");
+#endif
 	for (i = 0u; i < ns; i++)
 	{
 		uint32_t j = (oldest + i) % ANC_DIAG_SNAP;
@@ -1871,6 +1952,9 @@ int main(int argc, char *argv[])
 	ANC_Init();
 #if ANC_PATHS_FROM_HOST_ON
 	Load_Paths();   /* on-site S-hat / F-hat if tools/export_paths.py --runtime wrote them */
+#if ANC_TACH_ON
+	Load_Tach_Table();   /* after the paths: the table must match the S-hat in use */
+#endif
 #endif
 	printf("[Step 7] ANC Algorithm Initialized\n");
 	fflush(stdout);
@@ -1901,17 +1985,27 @@ int main(int argc, char *argv[])
 		printf("\n=======================================================\n");
 		printf(">>> SYSTEM READY: Running audio streaming talkthrough <<<\n");
 #if (APP_MODE == APP_MODE_ANC)
+#if ANC_TACH_ON
+		printf(">>> MODE: ANC (fan tach reference: narrowband FxLMS per fan order, 48 kHz core, codec 192 kHz)\n");
+		printf(">>> Clamp %g; ANC starts %u s after boot; tach on J16 Tip (slot %d), %d pulses per revolution, f0 from "
+			   "the last %d revolutions; Err guard band %s\n", ANC_SAFE_OUTPUT_LIMIT, ANC_START_DELAY_S, ANC_TACH_SLOT,
+			   ANC_TACH_PPR, ANC_TACH_REVS, ANC_REF_BAND_NAME);
+#else
 		printf(">>> MODE: ANC (FxNLMS, 48 kHz core, codec 192 kHz)\n");
 		printf(">>> Ref band %s, mu %g, eps %g, clamp %g; ANC starts %u s after boot\n",
 			   ANC_REF_BAND_NAME, ANC_MU, ANC_EPSILON, ANC_SAFE_OUTPUT_LIMIT, ANC_START_DELAY_S);
 #if ANC_UPDATE_BAND_ON
 		printf(">>> W update sees only that band: Err and x' go through the same band-pass first\n");
 #endif
+#endif
 #if ANC_PATHS_FROM_HOST_ON
 		printf(">>> S-hat: %s%s%s\n", g_PathLoadedS ? ANC_PATH_FILE_S : "compiled-in second_path.h",
 			   g_PathLoadedS ? ": " : "", g_PathNoteS);
 		printf(">>> F-hat: %s%s%s\n", g_PathLoadedF ? ANC_PATH_FILE_F : "compiled-in feedback_path.h",
 			   g_PathLoadedF ? ": " : "", g_PathNoteF);
+#endif
+#if ANC_TACH_ON
+		Tach_Banner();
 #endif
 #if ANC_RESCALE
 		printf(">>> Output limit %g kept by scaling W down (anti-windup: no clipping, W does not grow past it)\n",
@@ -2192,12 +2286,23 @@ int main(int argc, char *argv[])
 #if ANC_STATUS_ON
 				{
 					ANC_Status st;
+					char tachLine[160] = "";
 					ANC_Get_Status(&st);
-					/* Fields are explained at ENABLE_ANC_STATUS */
-					printf("[ANC #%u] %s t=%+.1f s  ref=%.1f err=%.1f dB  Px'=%.2e  y_pk=%.3f clip=%u/%u  W2=%.3e\n",
+#if ANC_TACH_ON
+					{
+						ANC_Tach_Status ts;
+						ANC_Tach_Get_Status(&ts);
+						snprintf(tachLine, sizeof(tachLine), "[TACH #%u] %s f0=%.2f Hz (%.0f rpm) level=%.1f dBFS edges=%u "
+								"lost=%u rejected=%u orders on=%u%s\n", lastCount, ts.locked ? "locked " : "no lock", ts.f0,
+								60.0f * ts.f0, ts.level_db, (unsigned)ts.edges, (unsigned)ts.lost, (unsigned)ts.rejected,
+								(unsigned)ts.active, ts.table_ok ? "" : " (no step table)");
+					}
+#endif
+					/* Fields are explained at ENABLE_ANC_STATUS; tachLine is the tach build's [TACH] line, in the same call */
+					printf("[ANC #%u] %s t=%+.1f s  ref=%.1f err=%.1f dB  Px'=%.2e  y_pk=%.3f clip=%u/%u  W2=%.3e\n%s",
 						   lastCount, st.tripped ? "trip" : (!st.running ? "wait" : (st.output_on ? "run " : "off ")), st.seconds,
 						   10.0f * log10f(st.ref_ms + 1e-30f), 10.0f * log10f(st.err_ms + 1e-30f),
-						   st.p_x, st.y_peak, st.clipped, st.samples, st.w_energy);
+						   st.p_x, st.y_peak, st.clipped, st.samples, st.w_energy, tachLine);
 					fflush(stdout);
 				}
 #endif

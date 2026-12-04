@@ -2,9 +2,10 @@
 """Compile the firmware sources with cc21k in several configurations, without CCES and without the board.
 
 Each variant copies the firmware sources at the repo root (*.c, *.h) to a temporary folder, rewrites some #defines
-(APP_MODE, ANC_REF_BAND, ANC_DIAG, ...) and compiles Audio_Talkthrough_I2S.c and anc_fxnlms.c with the Release flags
-of the SHARC Core1 project (.cproject: -proc ADSP-SC598 -si-revision any -O -DCORE1 -DNDEBUG -DADI_MCAPI, include
-folder system/). It only compiles: nothing is linked, so memory placement is not checked.
+(APP_MODE, ANC_REF_BAND, ANC_DIAG, ANC_TACH, ...) and compiles Audio_Talkthrough_I2S.c, anc_fxnlms.c and anc_tach.c
+with the Release flags of the SHARC Core1 project (.cproject: -proc ADSP-SC598 -si-revision any -O -DCORE1 -DNDEBUG
+-DADI_MCAPI, include folder system/). It only compiles: nothing is linked, so memory placement is not checked. The
+tach-* variants stand for the CCES configuration Tach (Release + ANC_TACH=1, the fan tach reference, anc_tach.h).
 
   python tools/compile_check.py [--cces DIR] [--only NAME ...] [--keep DIR] [--list]
 
@@ -22,7 +23,7 @@ from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[1]
 PROJECT = REPO / 'EV-SOMCRR-EZKIT' / 'SC598' / 'sharc' / 'AD_Talkthrough_I2S_SC598_SHARC_Core1'
-SOURCES = ('Audio_Talkthrough_I2S.c', 'anc_fxnlms.c')
+SOURCES = ('Audio_Talkthrough_I2S.c', 'anc_fxnlms.c', 'anc_tach.c')
 FLAGS = ['-proc', 'ADSP-SC598', '-si-revision', 'any', '-O', '-DCORE1', '-DNDEBUG', '-DADI_MCAPI']
 
 # name: {define: value}. The first one is the tree as it is.
@@ -54,6 +55,14 @@ VARIANTS = {
     'diag-line-in': {'APP_MODE': 'APP_MODE_DIAG_LINE_IN'},
     'dac-id': {'APP_MODE': 'APP_MODE_DIAG_DAC_ID'},
     'speaker-test': {'APP_MODE': 'APP_MODE_SPEAKER_TEST'},
+    'tach': {'ANC_TACH': '1'},
+    'tach-diag-off': {'ANC_TACH': '1', 'ANC_DIAG': '0'},
+    'tach-rescale-off': {'ANC_TACH': '1', 'ANC_RESCALE': '0'},
+    'tach-paths-from-host-off': {'ANC_TACH': '1', 'ANC_PATHS_FROM_HOST': '0'},
+    'tach-band-none': {'ANC_TACH': '1', 'ANC_REF_BAND': 'ANC_REF_BAND_NONE'},
+    'tach-auto-off': {'ANC_TACH': '1', 'ANC_AUTO_OFF_S': '90u'},
+    'tach-buttons-off': {'ANC_TACH': '1', 'ANC_BUTTONS': '0'},
+    'tach-path-measure': {'ANC_TACH': '1', 'APP_MODE': 'APP_MODE_PATH_MEASURE'},
 }
 DIAG_RE = re.compile(r'\b(warning|error)\b', re.I)
 

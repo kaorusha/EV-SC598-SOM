@@ -10,6 +10,13 @@
 // 取樣率: codec 192 kHz，ANC 核心 48 kHz (192 kHz 每 ANC_DECIM 個 frame 算一次，降頻 / 升頻濾波見 anc_rate.h)
 #define ANC_CORE_FS         48000u
 
+// 參考訊號 (2026-12-03 加): 0 = 參考麥的 FxNLMS (Release 建置)。1 = 風扇轉速計 (tach) 的窄頻 FxLMS (anc_tach.h)，
+// CCES 的 Tach 建置組態 (Release 加 ANC_TACH=1) 用。tach 版不用參考麥、F̂ 的回授中和和 W；限幅、防飽和、發散保護、
+// 輸出開關、按鍵和 ANC_DIAG 都一樣。它的步長表 (tools/tach_table.py) 要用正在用的 Ŝ 算，否則輸出一直是 0
+#ifndef ANC_TACH   // 建置組態可以設定
+#define ANC_TACH            0
+#endif
+
 // 演算法配置常數 (以下取樣數、步長、時間常數皆以 48 kHz 核心取樣為單位)
 #define ANC_W_TAPS          2048    // 主自適應濾波器階數 W(z)，42.7 ms (192 kHz 核心時 1024 階僅 5.3 ms)
 
@@ -109,7 +116,7 @@
 // tach_sim.py，μ 0.02) 50% 的 f0 8.4 -> 4.9 dB、30% 的 f0 (191 Hz) 5.9 -> 1.5 dB；帶通內的音相差約 ±1 dB，總量不變。
 // 0 = 舊的做法 (e 不濾波，x' 只經過 u 的帶通)。ANC_REF_BAND_NONE 時沒有作用
 #define ANC_UPDATE_BAND         1
-#define ANC_UPDATE_BAND_ON      (ANC_UPDATE_BAND && (ANC_REF_BAND != ANC_REF_BAND_NONE))
+#define ANC_UPDATE_BAND_ON      (ANC_UPDATE_BAND && (ANC_REF_BAND != ANC_REF_BAND_NONE) && !ANC_TACH)   // tach 版沒有 W
 
 // 發散保護之二。2026-11-19 加，因為防飽和讓上面的截斷比例幾乎不會超過門檻。
 // 問題: W 往錯的方向長時 (例如 Ŝ 相位錯)，防飽和把輸出擋在限幅，喇叭一直送一個不削波的音，截斷比例看不出來。
@@ -195,8 +202,8 @@ typedef struct
     float    ref_ms;    // 參考麥原始訊號的均方值 (回授中和、帶通之前)
     float    err_ms;    // 誤差麥的均方值
     float    y_peak;    // 限幅前的最大 |y|
-    float    p_x;       // ANC_W_TAPS * x' 功率 = 正規化分母扣掉 ANC_EPSILON
-    float    w_energy;  // sum w^2 (持續變大 = 發散)
+    float    p_x;       // ANC_W_TAPS * x' 功率 = 正規化分母扣掉 ANC_EPSILON (tach 版: 0)
+    float    w_energy;  // sum w^2 (持續變大 = 發散；tach 版: sum |w_k|^2)
 } ANC_Status;
 
 // 診斷紀錄 (ANC_DIAG): ANC 運轉時不能 printf (JTAG 暫停會讓輸出卡住)，所以先存在 L2，判定發散或定時關閉
@@ -205,6 +212,7 @@ typedef struct
 //   - 每 ANC_DIAG_TICK_MS 一筆: 限幅前 |y| 的峰值、被限幅的比例、x / F̂y / u / y / e 的均方值、W2，保留最近 ANC_DIAG_HIST 筆
 //   - 最近 ANC_DIAG_SNAP 個核心取樣的 x (參考麥)、F̂y (回授估計)、u (帶通後、送進 W 的參考)、限幅前的 y、e (誤差麥)，
 //     判定或關閉輸出時凍結 (輸出關著時不記錄)
+//   - tach 版 (ANC_TACH): F̂y 的位置記 tach 輸入 (Slot 3)，u 的位置記轉子角度 (圈，0..1)；每筆另記 tach 的 f0
 // 起因: 2026-11-17 實驗室 400-5000 Hz 實測 17.5 s 後判定 (一半取樣被限幅，約 3573 Hz)，誤差麥上卻看不到任何頻率
 // 變大。要看到 y 本身，才分得出是輸出不夠 (W 越加越大) 還是 y 裡有誤差麥聽不到的成分
 #define ANC_DIAG             1
@@ -224,7 +232,10 @@ typedef struct
     float u_ms;     // 帶通後、送進 W 的參考的均方值
     float y_ms;     // 限幅後 y 的均方值
     float e_ms;     // 誤差麥的均方值
-    float w2;       // 這一筆結束時的 sum w^2
+    float w2;       // 這一筆結束時的 sum w^2 (tach 版: sum |w_k|^2)
+#if ANC_TACH
+    float f0;       // 這一筆結束時 tach 的 f0 (Hz)；沒鎖定時 0
+#endif
 } ANC_Diag_Rec;
 
 // 對外 API 函式宣告
