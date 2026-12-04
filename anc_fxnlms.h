@@ -105,8 +105,8 @@
 // 每個濾波器的響應: 190 Hz -28.7 dB、595 Hz -0.1、3616 Hz -1.3、7144 Hz -24.6、10715 Hz -43.1 dB。梯度是 e 和 x'
 // 相乘，兩個都乘上這個響應: 190 Hz 的步長只剩約 1/600。
 // 對帶內的音 (2026-12-02、12-03 的 ANC_DIAG 快照估計): 帶通後的 x' 功率少約 1 dB，100% duty 的 f0 有效步長約 1.2 倍、
-// 6 f0 約 0.95 倍。代價: 50% duty 的 f0 (305 Hz，在帶通下緣外) 步長只剩約 0.1 倍，這個音幾乎不再消 (2026-12-02 消
-// 8.4 dB，只佔總量約 0.1 dB)；30% duty 的 f0 (191 Hz) 也一樣。
+// 6 f0 約 0.95 倍。代價: 帶通下緣外的 f0 步長只剩約 0.1 倍 (50% duty 的 305 Hz)，少降約 4 dB: 模擬 (FxNLMS repo 的
+// tach_sim.py，μ 0.02) 50% 的 f0 8.4 -> 4.9 dB、30% 的 f0 (191 Hz) 5.9 -> 1.5 dB；帶通內的音多降約 1 dB，總量不變。
 // 0 = 舊的做法 (e 不濾波，x' 只經過 u 的帶通)。ANC_REF_BAND_NONE 時沒有作用
 #define ANC_UPDATE_BAND         1
 #define ANC_UPDATE_BAND_ON      (ANC_UPDATE_BAND && (ANC_REF_BAND != ANC_REF_BAND_NONE))
