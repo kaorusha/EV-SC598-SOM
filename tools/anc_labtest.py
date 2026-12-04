@@ -65,6 +65,8 @@ the levels of each on and off stretch. The ANC-on windows leave out the off stre
 Edges after the start are looked for only in a pushbutton test: run --buttons, which the .json keeps, or
 analyze --buttons. Otherwise only the start counts, because with one or two reduced tones the attenuation dips to
 the ANC-off level now and then while ANC runs. With the 400-4000 band (three tones) no such dip was seen in 120 s.
+The other way round, while the output is off the tones sometimes sink together for a few tens of ms: an output on
+counts only if the tones then stay down for SW_MIN_ON_S (0.5 s).
 For a pushbutton test, also give run a --timeout that covers the presses (e.g. 150). Wait 10 s after the ANC start
 (LED9 steady) before the first press, and about 10 s between presses.
 
@@ -128,6 +130,9 @@ SW_MIN_OFF_S = 0.01        # anything less is a dip of the attenuation, not an o
                            # tones stay within 3 dB of the ANC-off level for just 13-19 ms (2026-11-19)
 SW_MED_S = 0.02            # running median of the mean attenuation before the on/off decision
 SW_DIP_S = 1.5             # off for less than this, then on again: a restart (SW3) while the output was on
+SW_MIN_ON_S = 0.5          # an output-on must hold this long with the tones at least thr_on quieter (median): while
+                           # the output is off, f0, 2 f0 and 6 f0 sometimes sink together for 30-40 ms and pass thr_on
+                           # (2026-12-03 run2: a false on / SW3 / off 7 s after SW4 off); SW4 on and SW3 keep them down
 CONV_DB = 10.0             # convergence: CONV_DB quieter, or the steady attenuation - 3 dB when that is less
 CLICK_BAND = (5000.0, 20000.0)   # edge transient: 2 ms rms in this band
 C_TONE = {'f0': '#159a85', '2 f0': '#2a6fdb', '5 f0': '#b07d12', '6 f0': '#8e44ad', 'mean': '#3d3d3d'}
@@ -530,15 +535,30 @@ def switch_analysis(x, ta, f0, band, t_end, stops, buttons=False):
         elif on and Amax[i] <= SW_OFF_DB:
             on = False
             trans.append(i)
-    ignored, k = 0, 1              # an off must come close to the ANC-off level; a dip of the attenuation is no off
-    while k < len(trans):
-        sl = slice(trans[k], trans[k + 1] if k + 1 < len(trans) else t.size)
-        if (Am[sl][ok[sl]].min(initial=np.inf) <= SW_FLOOR_DB
-                and np.sum((Amax[sl] <= SW_OFF_DB) & ok[sl]) >= SW_MIN_OFF_S * ENV_FS):
-            k += 2
-        else:
-            del trans[k:k + 2]
-            ignored += 1
+    ignored, ignored_on, changed = 0, 0, True
+    while changed:
+        changed, k = False, 1      # an off must come close to the ANC-off level; a dip of the attenuation is no off
+        while k < len(trans):
+            sl = slice(trans[k], trans[k + 1] if k + 1 < len(trans) else t.size)
+            if (Am[sl][ok[sl]].min(initial=np.inf) <= SW_FLOOR_DB
+                    and np.sum((Amax[sl] <= SW_OFF_DB) & ok[sl]) >= SW_MIN_OFF_S * ENV_FS):
+                k += 2
+            else:
+                del trans[k:k + 2]
+                ignored += 1
+                changed = True
+        k = 2                      # an on after the start must hold: a short sink of the tones while off is no on
+        while k < len(trans):
+            last = k + 1 >= len(trans)
+            sl = slice(trans[k], t.size if last else trans[k + 1])
+            held = last or t[trans[k + 1]] - t[trans[k]] >= SW_MIN_ON_S
+            on_db = Am[sl][ok[sl]]
+            if held and on_db.size and np.median(on_db) >= thr_on:
+                k += 2
+            else:
+                del trans[k:k + 2]
+                ignored_on += 1
+                changed = True
 
     def cross(i, rising):          # time Ams crossed `mid` on the way to index i
         if not rising and not ok[i - 1]:   # off right after a frozen stretch: the firmware prints only once the
@@ -623,7 +643,7 @@ def switch_analysis(x, ta, f0, band, t_end, stops, buttons=False):
             excl.append((marks[n] - 0.3, np.inf if last else marks[n + 1] + 1.0))
     return dict(names=names, t=t, A=np.where(ok, A, np.nan), Am=np.where(ok, Am, np.nan), thr_on=thr_on, S=S,
                 st0=st0, events=events, segments=segs, exclude=excl, stop_times=stop_times, ignored=ignored,
-                buttons=buttons)
+                ignored_on=ignored_on, buttons=buttons)
 
 
 def measure(wav, f0=None, buttons=None):
@@ -782,6 +802,9 @@ def switch_lines(m):
                  '--buttons)')
     if sw['ignored']:
         L.append(f'  ({sw["ignored"]} dips of the attenuation that did not reach the ANC-off level were not counted)')
+    if sw.get('ignored_on'):
+        L.append(f'  ({sw["ignored_on"]} short sinks of the tones while the output was off, under {SW_MIN_ON_S:g} s, '
+                 f'were not counted as an output on)')
     if m['segs']:
         L.append('On / off stretches (without 1 s after a rise, 0.3 s after a fall and 0.2 s before an edge), '
                  'off - on re ANC off before the start:')
