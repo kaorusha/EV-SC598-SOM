@@ -12,6 +12,9 @@ that load and switch it on before ANC starts (ANC_START_DELAY_S after boot). A r
   python tools/anc_labtest.py check                      silent: build time, US205, Windows volume, input level now
   python tools/anc_labtest.py run --name "1117 ANC fan100 band400-1500" [--timeout 100] [--notes "..."] [--cces DIR]
                                   [--buttons]            pushbutton test: SW4 / SW3 edges and convergence (below)
+                                  [--config Tach]        load another CCES build configuration than Release; Tach =
+                                                         the fan tach reference (ANC_TACH, anc_tach.h). Its step
+                                                         table must match the S-hat (tools/tach_table.py)
   python tools/anc_labtest.py analyze <wav> [--f0 HZ] [--buttons]   again, from the saved files
   python tools/anc_labtest.py report <wav> [<wav> ...] [--labels ...] [--out DIR] [--name PREFIX]
                                                          slide figures for 1-3 runs (below)
@@ -94,10 +97,12 @@ import pathmeas as pm  # noqa: E402  import_sounddevice, wasapi_devices, windows
 REPO = Path(__file__).resolve().parents[1]
 OUT_DIR = REPO / 'measurements' / 'anc_test'
 DIAG_FILE = REPO / 'measurements' / 'anc_diag' / 'anc_diag_snapshot.txt'   # ANC_DIAG_FILE in anc_fxnlms.h
-DXE = (REPO / 'EV-SOMCRR-EZKIT' / 'SC598' / 'sharc' / 'AD_Talkthrough_I2S_SC598_SHARC_Core1' / 'Release'
-       / 'AD_Talkthrough_I2S_SC598_SHARC_Core1.dxe')
+PROJECT = REPO / 'EV-SOMCRR-EZKIT' / 'SC598' / 'sharc' / 'AD_Talkthrough_I2S_SC598_SHARC_Core1'
+DXE = PROJECT / 'Release' / 'AD_Talkthrough_I2S_SC598_SHARC_Core1.dxe'
 SOURCES = [REPO / f for f in ('Audio_Talkthrough_I2S.c', 'anc_fxnlms.c', 'anc_fxnlms.h', 'anc_ref_band.h',
-                              'anc_rate.h', 'second_path.h', 'feedback_path.h', 'speaker_test.h')]
+                              'anc_rate.h', 'second_path.h', 'feedback_path.h', 'speaker_test.h', 'anc_tach.c',
+                              'anc_tach.h')]
+TACH_TABLE = REPO / 'measurements' / 'anc_paths' / 'tach_table.bin'   # ANC_TACH_TABLE_FILE, Audio_Talkthrough_I2S.c
 FS = 48000
 PRE_S = 5.0                # recording before the runner starts
 AFTER_S = 20.0             # recording after the runner exits (ANC keeps running)
@@ -157,6 +162,26 @@ def cces_paths(arg):
     return runner, preload
 
 
+def config_dxe(config):
+    """The .dxe of a CCES build configuration of the SHARC Core1 project: Release (FxNLMS) or Tach (Release +
+    ANC_TACH=1, the fan tach reference)."""
+    return PROJECT / config / DXE.name
+
+
+def tach_table_check():
+    """Tach build: stop before the run when the step table is missing or made for another S-hat (the firmware would
+    keep the speaker output at 0)."""
+    import tach_table
+    h, desc = tach_table.firmware_s_hat()
+    if not TACH_TABLE.exists():
+        sys.exit(f'No {TACH_TABLE.name}: run python tools/tach_table.py first (S-hat: {desc}).')
+    raw = TACH_TABLE.read_bytes()
+    if raw[:4] != b'ANCT' or int.from_bytes(raw[28:32], 'little') != tach_table.s_hat_hash(h):
+        sys.exit(f'{TACH_TABLE.name} was made for another S-hat: run python tools/tach_table.py again (S-hat: {desc}).')
+    note = raw[80:128].rstrip(b'\0').decode('ascii', 'replace')
+    print(f'Tach step table: {note}, matches the S-hat {desc}')
+
+
 def runner_cmd(runner, preload, timeout_s, dxe=DXE):
     """CCES_runner loads dxe (default the Release build) on SHARC core 1 and runs it; the board runs on after it.
     dxe None: the preload alone (clocks and memory set up, no application)."""
@@ -165,11 +190,11 @@ def runner_cmd(runner, preload, timeout_s, dxe=DXE):
             '-c', f'0,CLEAR_SYMBOLS|RUN_AFTER_LOAD|{preload}' + (f',{dxe}' if dxe else '')]
 
 
-def build_state():
-    """(ok, text): the Release .dxe exists and is newer than every firmware source."""
-    if not DXE.exists():
-        return False, f'no Release build at {DXE.name}'
-    t_dxe = DXE.stat().st_mtime
+def build_state(dxe=DXE):
+    """(ok, text): the .dxe (default the Release build) exists and is newer than every firmware source."""
+    if not dxe.exists():
+        return False, f'no {dxe.parent.name} build at {dxe.name}'
+    t_dxe = dxe.stat().st_mtime
     newest = max((p for p in SOURCES if p.exists()), key=lambda p: p.stat().st_mtime)
     ok = t_dxe > newest.stat().st_mtime
     fmt = lambda t: time.strftime('%m/%d %H:%M:%S', time.localtime(t))  # noqa: E731
@@ -177,9 +202,9 @@ def build_state():
                 + ('' if ok else '  -> STALE, build first'))
 
 
-def check(sd, listen_s=2.0):
+def check(sd, listen_s=2.0, dxe=DXE):
     """Silent. Returns (ok, info dict)."""
-    ok_build, build = build_state()
+    ok_build, build = build_state(dxe)
     print('Build:', build)
     dev_in, _ = pm.wasapi_devices(sd, pm.DEVICE)
     vol = pm.windows_volume(dev_in['name'], capture=True)
@@ -200,7 +225,10 @@ def check(sd, listen_s=2.0):
 def run(a):
     runner, preload = cces_paths(a.cces)
     sd = pm.import_sounddevice()
-    ok, info = check(sd)
+    dxe = config_dxe(a.config)
+    if a.config.lower() == 'tach':
+        tach_table_check()
+    ok, info = check(sd, dxe=dxe)
     if not ok:
         sys.exit('Not running: fix the build or the audio device first.')
     OUT_DIR.mkdir(parents=True, exist_ok=True)
@@ -224,7 +252,7 @@ def run(a):
         if pos[0] >= buf.size:
             raise sd.CallbackStop
 
-    cmd = runner_cmd(runner, preload, a.timeout)
+    cmd = runner_cmd(runner, preload, a.timeout, dxe)
     t_wall0 = time.time()
     print(f'Recording from {time.strftime("%H:%M:%S")}; runner at +{PRE_S:.0f} s, program about '
           f'+{PRE_S + PROG_AFTER_RUNNER:.0f} s, ANC about +{PRE_S + ANC_AFTER_RUNNER:.0f} s:',
@@ -252,7 +280,7 @@ def run(a):
     meta = dict(fs=FS, started=wall_start, runner_start_s=round(to_s(t_start), 3),
                 runner_exit_s=round(to_s(t_exit), 3), runner_rc=rc, runner_timeout_s=a.timeout,
                 runner_cmd=subprocess.list2cmdline(cmd), xruns=flags, source=pm.git_state(), notes=a.notes,
-                buttons=a.buttons, **info)
+                buttons=a.buttons, config=a.config, **info)
     Path(str(base) + '.json').write_text(json.dumps(meta, ensure_ascii=False, indent=1), encoding='utf-8')
     print('Saved', base.name, '.wav/.log/.json')
     if DIAG_FILE.exists() and DIAG_FILE.stat().st_mtime > t_wall0:
@@ -1763,6 +1791,7 @@ def report_time(plt, runs, labels, names, path):
 DIAG_RE = re.compile(r'\[DIAG\] t=\s*([-\d.]+) y_pk=\s*([-\d.]+) clip=\s*([-\d.]+) x=\s*([-\d.]+) Fy=\s*([-\d.]+) '
                      r'u=\s*([-\d.]+) y=\s*([-\d.]+) e=\s*([-\d.]+) W2=\s*([-\d.eE+]+)')
 DIAG_NAMES = ['x (Ref)', 'Fy (feedback est.)', 'u (into W)', 'y (before clamp)', 'e (Err)']
+DIAG_NAMES_TACH = ['x (Ref, unused)', 'tach input', 'rotor angle (rev)', 'y (before clamp)', 'e (Err)']   # Tach build
 DIAG_COLS = ['#7a7a7a', '#d9822b', '#2a6fdb', '#8e44ad', '#17a589']
 
 
@@ -1774,7 +1803,9 @@ def diag(wav, clamp=0.9):
     base = Path(str(wav)[:-4])
     log = Path(str(base) + '.log').read_text(encoding='utf-8', errors='replace')
     H = np.array([[float(v) for v in m.groups()] for m in DIAG_RE.finditer(log)])
-    L = [f'{base.name}: {len(H)} [DIAG] records']
+    tach = 'MODE: ANC (fan tach' in log
+    names = DIAG_NAMES_TACH if tach else DIAG_NAMES
+    L = [f'{base.name}: {len(H)} [DIAG] records' + (' (tach build: Fy = tach input, u unused)' if tach else '')]
     if len(H):
         L.append('   t (s)   y_pk   clip    x     Fy     u      y      e     (dB re FS)   W2')
         for i in sorted(set(list(range(min(4, len(H)))) + list(range(max(4, len(H) - 12), len(H))))):
@@ -1803,7 +1834,7 @@ def diag(wav, clamp=0.9):
         L.append(f'Snapshot: {n} samples ({1e3 * n / FS:.1f} ms) up to the trip or switch-off'
                  + (f'; PARTIAL, the board was writing {expected} when the runner ended' if expected and n < expected
                     else ''))
-        for k, nm in enumerate(DIAG_NAMES):
+        for k, nm in enumerate(names):
             v = S[:, k]
             L.append(f'  {nm:20s} rms {db(np.sqrt(np.mean(v ** 2))):6.1f} dB  peak {np.max(np.abs(v)):.4f}')
         y = S[:, 3]
@@ -1819,8 +1850,11 @@ def diag(wav, clamp=0.9):
             if any(abs(f[i] - s) < 20 for s in seen):
                 continue
             seen.append(f[i])
-            L.append(f'    {f[i]:7.1f} Hz: y {spec[3][i]:.4f}  u {spec[2][i]:.2e}  x {spec[0][i]:.2e}  '
-                     f'Fy {spec[1][i]:.2e}  e {spec[4][i]:.2e}   |y/u| {db(spec[3][i] / max(spec[2][i], 1e-30)):5.1f} dB')
+            if tach:
+                L.append(f'    {f[i]:7.1f} Hz: y {spec[3][i]:.4f}  e {spec[4][i]:.2e}')
+            else:
+                L.append(f'    {f[i]:7.1f} Hz: y {spec[3][i]:.4f}  u {spec[2][i]:.2e}  x {spec[0][i]:.2e}  '
+                         f'Fy {spec[1][i]:.2e}  e {spec[4][i]:.2e}   |y/u| {db(spec[3][i] / max(spec[2][i], 1e-30)):5.1f} dB')
             if len(seen) >= 6:
                 break
     txt = '\n'.join(L)
@@ -1839,7 +1873,7 @@ def diag(wav, clamp=0.9):
             a.grid(True, lw=0.5, color=GRID)
         a3 = fig.add_subplot(gs[1, 0])
         for k, c in zip(range(3, 8), DIAG_COLS):
-            a3.plot(t, H[:, k], color=c, lw=1.1, label=DIAG_NAMES[k - 3].split()[0])
+            a3.plot(t, H[:, k], color=c, lw=1.1, label=names[k - 3].split()[0])
         a3.set_title('levels per record, dB re FS (y after the clamp)', loc='left')
         a3.legend(frameon=False, ncol=5, fontsize=8, loc='lower left')
         a3.grid(True, lw=0.5, color=GRID)
@@ -1850,7 +1884,7 @@ def diag(wav, clamp=0.9):
     if S is not None:
         a5 = fig.add_subplot(gs[2, :])
         for k in range(5):
-            a5.semilogx(f[m], db(spec[k][m]), color=DIAG_COLS[k], lw=1.0, label=DIAG_NAMES[k])
+            a5.semilogx(f[m], db(spec[k][m]), color=DIAG_COLS[k], lw=1.0, label=names[k])
         top = max(db(np.max(s[m])) for s in spec)
         a5.set_ylim(top - 130, top + 5)
         a5.set_title(f'snapshot spectra, last {1e3 * n / FS:.0f} ms before the trip or switch-off (amplitude, dB re FS)',
@@ -1942,13 +1976,16 @@ def synth(path):
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = ap.add_subparsers(dest='cmd', required=True)
-    sub.add_parser('check')
+    c = sub.add_parser('check')
+    c.add_argument('--config', default='Release', help='CCES build configuration to check (default Release)')
     r = sub.add_parser('run')
     r.add_argument('--name', required=True, help='"MMDD ANC ..." file name in measurements/anc_test/')
     r.add_argument('--notes', default='', help='conditions: fan duty, band, who is in front of the outlet, ...')
     r.add_argument('--timeout', type=float, default=TIMEOUT_S, help='runner timeout, s (the board runs on after it)')
     r.add_argument('--cces', help='CrossCore Embedded Studio folder (default: CCES_ROOT)')
     r.add_argument('--buttons', action='store_true', help='pushbutton test: look for SW4 / SW3 edges after the start')
+    r.add_argument('--config', default='Release',
+                   help='CCES build configuration to load: Release (FxNLMS, default) or Tach (fan tach reference)')
     z = sub.add_parser('analyze')
     z.add_argument('wav')
     z.add_argument('--f0', type=float, help='fan f0 in Hz (default: fan_f0, the fan line series with ANC off)')
@@ -1998,7 +2035,7 @@ def main():
     s.add_argument('wav')
     a = ap.parse_args()
     if a.cmd == 'check':
-        ok, _ = check(pm.import_sounddevice())
+        ok, _ = check(pm.import_sounddevice(), dxe=config_dxe(a.config))
         print('READY' if ok else 'NOT READY')
     elif a.cmd == 'run':
         run(a)
