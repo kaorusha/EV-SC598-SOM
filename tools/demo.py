@@ -10,9 +10,16 @@ ANC, then leave the US205 to REW for the live Err spectrum.
   python tools/demo.py anc [--notes "..."]  steps 7-8 with the S/F files there are now
   python tools/demo.py review <npz> [...]   the step 5 checks for earlier pathmeas.py results (silent)
 
-Setup as in the lab: J17 -> ground-loop isolator -> L/R split cable, one leg in the US205 mic input; US205 output ->
-J16; J18 Right -> speaker amp; EZ-KIT debug USB to the laptop. CrossCore comes from --cces or CCES_ROOT. REW must be
-closed until step 8 (the scripts open the US205 in WASAPI exclusive mode), and no CCES debug session may be active.
+Setup as in the lab: J17 -> L/R split cable, one leg in the US205 mic input; J18 Right -> speaker amp; EZ-KIT debug
+USB to the laptop. Two cabling states, prompted at each step:
+  - S and F: US205 output -> J16 (the sweeps), the D650 ground-loop isolator OUT (with the isolator in and J16
+    plugged, J17 Right carried -30 dBFS white noise, 2026-11-30). The isolator does not change the measured path: the
+    timing reference passes it too.
+  - ANC: J16 OUT and the isolator IN between J17 and the split cable. J16 plugged bypasses the isolator, and the
+    ground loop (board -> debug USB -> laptop -> US205 -> J17) puts a fake 2 f0 and a 6 f0 floor into the Err signal.
+CrossCore comes from --cces or CCES_ROOT. REW must be closed until step 8 (the scripts open the US205 in WASAPI
+exclusive mode), and no CCES debug session may be active. Build both CCES configurations (Release and PathMeasure)
+after any source change: step 1 stops on a stale Release build.
 
 1. Check (silent). It stops on a missing or stale build, a busy US205 or no CCES_runner, and mutes the US205 output
    if needed: it stays muted except while pathmeas.py plays its sweeps (us205_mute.py run).
@@ -20,12 +27,13 @@ closed until step 8 (the scripts open the US205 in WASAPI exclusive mode), and n
    load after a board power-up pops loudly while the codecs start, so the speaker amp stays off for that one. The
    bridge passes only the PC sweeps to the speaker, so it is silent while the US205 output is muted.
 3. S: amp on, fan off, nobody in front of the outlet (people there change S above 500 Hz: after Enter there are 10 s
-   to step beside or behind the chassis), J17 Left in the mic input. The default settings are those of the compiled-in S-hat / F-hat (lab,
-   2026-11-17): S -3 dBFS 4M x 4 (6.2 min), F -12 dBFS 2M x 2 (1.6 min). --quick: 2M x 2 for both, 1.6 min each,
-   6 dB less SNR, for rehearsals.
+   to step beside or behind the chassis), J17 Left in the mic input. The default settings are those of the S-hat /
+   F-hat in use since 2026-11-30 (speaker knob 6.5 dB up from 11/17): S -9 dBFS 4M x 4 (6.2 min), F -12 dBFS 2M x 2
+   (1.6 min). --quick: 2M x 2 for both, 1.6 min each, 6 dB less SNR, for rehearsals.
 4. F: J17 Right in the mic input instead. --skip-f keeps the F there is: the Ref mic sits inside the box, and moving
    the chassis from the desk to the lab changed F by less than 0.7 dB / 5 deg in 400-1500 Hz (2026-11-17).
-5. Each new path against the compiled-in one (second_path.h / feedback_path.h).
+5. Each new path against the one the ANC build loads now (measurements/anc_paths/*.bin, else the compiled-in
+   second_path.h / feedback_path.h).
    Errors offer the measurement again and are never exported:
    - wrong jack or no signal: over 200 Hz-8 kHz (mean of the 1/3-octave levels) F is 18.3 dB louder than S, while
      S measured on other days, at the desk, in the lab and with the user seated stayed within 0.6 dB, and F within
@@ -37,15 +45,16 @@ closed until step 8 (the scripts open the US205 in WASAPI exclusive mode), and n
    - run to run more than 1 dB or 10 deg in an octave of the ANC band (2026-11-05..17: at most 0.2 dB / 3.4 deg):
      someone moved in front of the outlet during the sweeps;
    - SNR under 15 dB at a fan tone in the ANC band (2026-11-17: 25-41 dB): the fan was on, or noise.
-   For information, the phase against the compiled-in path over the ANC band. Where the S phase is more than
-   90 deg off, the compiled-in S-hat would make FxNLMS push the Err up at this site.
+   For information, the phase against the path in use over the ANC band. Where the S phase is more than
+   90 deg off, the S-hat in use would make FxNLMS push the Err up at this site.
    The report goes to "<MMDD> <tag> check.txt" in the sweep folder.
 6. export_paths.py --runtime writes measurements/anc_paths/second_path.bin / feedback_path.bin, which the ANC build
    reads over JTAG at start-up instead of the compiled-in headers (ANC_PATHS_FROM_HOST).
-7. ANC: J17 Left in the mic input, fan on, amp on. anc_labtest.py run loads the Release build and records the Err mic
-   for about 95 s (ANC starts about 32 s after the load starts), then prints the attenuation. The boot banner must
-   name the files, and in "all" the ones just measured. Who sits or stands where goes into the notes, since it
-   changes the fan tones at the Err mic (2026-11-23: 6 f0 -9 dB with the user seated next to the chassis).
+7. ANC: J16 out, isolator in, J17 Left in the mic input, fan on, amp on. anc_labtest.py run loads the Release build
+   and records the Err mic for about 95 s (ANC starts about 32 s after the load starts), then prints the attenuation.
+   The boot banner must name the files, and in "all" the ones just measured. Who sits or stands where goes into the
+   notes, since it changes the fan tones at the Err mic (2026-11-23: 6 f0 -9 dB with the user seated next to the
+   chassis).
 8. Hand-over: REW RTA on the US205 for the audience. SW4 = speaker output off/on (W kept), SW3 = restart (W = 0),
    LED10 = divergence guard trip (speaker muted: press SW3). ANC runs until the board is switched off: SW4 off, then
    the amp, then the board.
@@ -75,8 +84,8 @@ import us205_mute            # noqa: E402  set_mute
 
 REPO = TOOLS.parent
 CORE_FS = 48000
-MEASURE = {'S': dict(level=-3.0, length='4M', repeats=4),    # the compiled-in S-hat / F-hat (lab, 2026-11-17)
-           'F': dict(level=-12.0, length='2M', repeats=2)}
+MEASURE = {'S': dict(level=-9.0, length='4M', repeats=4),    # as the S-hat / F-hat in use (2026-11-30, new knob;
+           'F': dict(level=-12.0, length='2M', repeats=2)}   # 11/17 at the old knob: S -3 dBFS)
 QUICK = dict(length='2M', repeats=2)
 BRIDGE_TIMEOUT_S = 30.0    # runner timeout for the PathMeasure load: the program starts about 8 s after the runner,
                            # and its banner (about 25 JTAG prints of about 0.4 s) is out some 12 s later
@@ -161,13 +170,19 @@ def in_use(path):
     return f"compiled-in {name}{f' ({Path(src[1].strip()).stem})' if src else ''}; {rel}: {note}"
 
 
-def header_response(path, n):
-    """The compiled-in S-hat / F-hat on the rfft grid of n points at the core rate, as pathmeas.py measures the path:
-    F-hat tap 0 multiplies y(n-1) (export_paths.py), so F gets its sample back."""
-    H = np.fft.rfft(ep.header_taps(path).astype(float), n)
+def reference_response(path, n):
+    """The S-hat / F-hat the ANC build loads now (measurements/anc_paths/*.bin, else the compiled-in header; both hold
+    the same taps from export_paths.py) on the rfft grid of n points at the core rate, as pathmeas.py measures the
+    path: F-hat tap 0 multiplies y(n-1), so F gets its sample back. Returns (H, what it is, for the report).
+    The files follow the speaker knob (2026-11-30: 6.5 dB up), the compiled-in headers do not (lab, 2026-11-17)."""
+    taps, note = runtime_taps(path)
+    name = f'the {path}-hat in use ({note})'
+    if taps is None:
+        taps, name = ep.header_taps(path).astype(float), f'the compiled-in {path}-hat ({ep.HEADER[path][0]})'
+    H = np.fft.rfft(taps, n)
     if path == 'F':
         H = H * np.exp(-2j * np.pi * np.arange(H.size) / n)
-    return H
+    return H, name
 
 
 def third_octaves(f, H):
@@ -181,7 +196,7 @@ def third_octaves(f, H):
 # ---------------------------------------------------------------- step 5: checks of a new path
 
 def review(npz, band):
-    """The checks of one pathmeas.py result (.npz) against the compiled-in paths: (errors, warnings, report lines)."""
+    """The checks of one pathmeas.py result (.npz) against the paths in use: (errors, warnings, report lines)."""
     z = np.load(npz, allow_pickle=True)
     f, M, Nm, Xs = z['f'], z['X'], z['N'], z['X_runs']
     meta = json.loads(str(z['meta']))
@@ -190,16 +205,18 @@ def review(npz, band):
     n = 2 * (f.size - 1)
     if meta.get('fs') != CORE_FS or not np.allclose(f, np.fft.rfftfreq(n, 1 / CORE_FS)):
         sys.exit(f'{Path(npz).name}: not a {CORE_FS} Hz pathmeas.py result')
-    hdr = {p: header_response(p, n) for p in 'SF'}
+    ref = {p: reference_response(p, n) for p in 'SF'}
+    hdr = {p: ref[p][0] for p in 'SF'}
     errors, warnings = [], []
     L = [f"== {Path(npz).stem}: {Xs.shape[0]} run(s), started {meta.get('started', '?')}; notes: "
-         f"{meta.get('notes') or 'none'}"]
+         f"{meta.get('notes') or 'none'}",
+         f'Compared with {ref[path][1]}']
 
     lv = third_octaves(f, M)
     d = {p: lv - third_octaves(f, hdr[p]) for p in 'SF'}
     own, oth = float(d[path].mean()), float(d[other].mean())
     shape = {p: float(np.std(d[p])) for p in 'SF'}    # S vs S 0.3-1.6 dB rms, S vs F 3.1-3.5 (2026-11-05..17)
-    L.append(f'Level re the compiled-in {path} / {other} (1/3 octaves {MIC_BAND[0]:g} Hz-{MIC_BAND[1] / 1e3:g} kHz): '
+    L.append(f'Level re the {path} / {other} in use (1/3 octaves {MIC_BAND[0]:g} Hz-{MIC_BAND[1] / 1e3:g} kHz): '
              f'mean {own:+.1f} / {oth:+.1f} dB, shape {shape[path]:.1f} / {shape[other]:.1f} dB rms')
     if abs(own) > WRONG_MIC_DB:
         if own < -WRONG_MIC_DB and oth < -WRONG_MIC_DB:
@@ -212,7 +229,7 @@ def review(npz, band):
             errors.append(f'{path} is {own:+.1f} dB off: check the speaker knob, the amp, J18 and the Windows output '
                           f'volume')
     elif abs(own) > LEVEL_DB:
-        warnings.append(f'{path} is {own:+.1f} dB off the compiled-in one (other days and seats: within 0.6 dB): '
+        warnings.append(f'{path} is {own:+.1f} dB off the one in use (other days and seats: within 0.6 dB): '
                         f'speaker knob, amp gain or Windows output volume?')
 
     octs = [i for i, fc in enumerate(pm.OCTAVES) if band[0] <= fc <= band[1]]
@@ -241,12 +258,12 @@ def review(npz, band):
     r = cp.smooth_c(fm, M[m]) / cp.smooth_c(fm, hdr[path][m])
     ph, mag = np.degrees(np.angle(r)), 20 * np.log10(np.abs(r))
     at = [(ft, int(np.argmin(np.abs(fm - ft)))) for ft, _ in tones]
-    L.append(f'New / compiled-in {path} (1/12 octave): '
+    L.append(f'New / in use {path} (1/12 octave): '
              + ', '.join(f'{ft} Hz {mag[i]:+.1f} dB {ph[i]:+.0f} deg' for ft, i in at))
     over = cp.stretches(fm, (fm >= band[0]) & (fm <= band[1]) & (np.abs(ph) > 90))
     L.append(f'  phase more than 90 deg off in the band {band[0]:g}-{band[1]:g} Hz: '
              + (', '.join(f'{a:.0f}-{b:.0f} Hz' for a, b in over) or 'nowhere')
-             + (': the compiled-in S-hat would make FxNLMS push the Err up there' if over and path == 'S' else ''))
+             + (': the S-hat in use would make FxNLMS push the Err up there' if over and path == 'S' else ''))
     return errors, warnings, L
 
 
@@ -364,11 +381,13 @@ def prompt(path, quick, again):
             f"{s['repeats']} x {s['length']} sweeps at {s['level']:g} dBFS through the speaker, about "
             f"{run_minutes(s['length'], s['repeats']):.1f} min{', again' if again else ''}:")
     if path == 'S':
-        todo = ['speaker amp on (knob untouched)', 'fan OFF', 'J17 Left (Err mic) in the US205 mic input',
+        todo = ['US205 output in J16; ground-loop isolator OUT: the L/R split cable straight on J17',
+                'speaker amp on (knob untouched)', 'fan OFF', 'J17 Left (Err mic) in the US205 mic input',
                 f'nobody in front of the outlet: after Enter there are {STEP_AWAY_S:.0f} s to step beside or behind '
                 f'the chassis; keep people away until the last of the {s["repeats"]} speaker sweeps has ended']
     else:
-        todo = ['J17 Right (Ref mic) in the US205 mic input instead of J17 Left', 'amp on and fan off as for S']
+        todo = ['J17 Right (Ref mic) in the US205 mic input instead of J17 Left (isolator still out, J16 still in)',
+                'amp on and fan off as for S']
     return head + ''.join(f'\n  - {t}' for t in todo)
 
 
@@ -396,7 +415,7 @@ def paths_step(a, need):
             ask(prompt(path, a.quick, k > 1))
             notes = (f'demo.py {t}' + (f': {a.notes}' if a.notes else '') + '. Confirmed at the prompt: '
                      + ('speaker amp on, fan off, nobody in front of the outlet, ' if path == 'S' else
-                        'speaker amp on, fan off, ') + f'{pm.JACK[path]} in the US205 mic input')
+                        'speaker amp on, fan off, ') + f'isolator out, J16 in, {pm.JACK[path]} in the US205 mic input')
             if path == 'S':
                 print(f'Step away from the outlet now: the sweeps start in {STEP_AWAY_S:.0f} s.', flush=True)
                 time.sleep(STEP_AWAY_S)
@@ -438,8 +457,9 @@ def anc_step(a, tag, expect):
     print('\n' + '\n'.join(f'{p}-hat the ANC build will load: {in_use(p)}' for p in 'SF'))
     ask('ANC: the Release build is loaded and the Err mic recorded for about 95 s; ANC starts about 32 s after the\n'
         'load starts.\n'
-        '  - J17 Left (Err mic) in the US205 mic input\n'
-        '  - fan ON\n'
+        '  - J16 OUT: unplug the US205 output (plugged, it bypasses the isolator)\n'
+        '  - ground-loop isolator IN between J17 and the split cable; J17 Left (Err mic) in the US205 mic input\n'
+        '  - fan ON, at full speed before Enter\n'
         + ('  - speaker amp on' if expect else
            '  - speaker amp on; only if this is the first load since the board was powered up: amp OFF now, and on\n'
            '    once LED9 blinks (the 15 s wait before ANC starts)'))
@@ -449,7 +469,8 @@ def anc_step(a, tag, expect):
         sys.exit('\nStopped.')
     name = f"{day.strftime('%m%d')} ANC {tag}"
     notes = '; '.join([f'demo.py {tag}' + (f': {a.notes}' if a.notes else ''), f"people: {who or 'not given'}",
-                       'fan on, amp on, J17 Left in the US205 mic input (confirmed at the prompt)',
+                       'fan on, amp on, J16 out, isolator in, J17 Left in the US205 mic input (confirmed at the '
+                       'prompt)',
                        f"S-hat {in_use('S')}", f"F-hat {in_use('F')}"])
     cmd = [sys.executable, str(TOOLS / 'anc_labtest.py'), 'run', '--name', name, '--timeout', f'{ANC_TIMEOUT_S:g}',
            '--notes', notes] + (['--cces', a.cces] if a.cces else [])
@@ -460,8 +481,10 @@ def anc_step(a, tag, expect):
     print('\nHand-over:\n'
           '  - REW can have the US205 now: RTA on its mic input (J17 Left = Err mic). With SW4 off (LED9 off),\n'
           '    "Save current" keeps the ANC-off spectrum as the reference trace; SW4 on shows the reduction.\n'
+          '    At 100 % duty watch f0 (about 595 Hz) and 6 f0 (about 3.6 kHz).\n'
           '  - SW4 = speaker output off/on (W kept), SW3 = restart (W = 0); LED10 = guard trip (speaker muted): SW3.\n'
-          '  - ANC runs until it is switched off: SW4 off first, then the amp, then the board.')
+          '  - ANC runs until it is switched off: SW4 off first, then the amp, then the board.\n'
+          '  - Close REW before the next demo.py or anc_labtest.py run: they need the US205 for themselves.')
 
 
 def anc_report(name, expect):
