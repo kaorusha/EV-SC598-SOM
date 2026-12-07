@@ -107,6 +107,13 @@ static float low_avg = 0.0f;                   // 低通後 y 的均方，以 AN
 static float low_lim = 1.0f;                   // 10^(ANC_TRIP_LOW_DBFS / 10)，ANC_Init 算
 static volatile float trip_low = 0.0f;         // 判定當時的 low_avg
 
+// 發散保護之四 (anc_fxnlms.h 的 ANC_TRIP_W2): W 的能量 sum w^2。輸出完全打開時每個取樣加 ANC_TRIP_W2_CHUNK 個係數的平方，
+// 一輪 ANC_W_TAPS 個加完就比一次門檻 (tach 版沒有 W，這些只留著讓 ANC_Get_Trip 回 0)
+static float    w2_acc  = 0.0f;                // 這一輪的部分和
+static uint32_t w2_pos  = 0u;                  // 下一個要加的係數
+static float    w2_last = 0.0f;                // 上一輪算完的 W2
+static volatile float trip_w2 = 0.0f;          // 判定當時的 w2_last
+
 /** @brief 4 階 Butterworth 低通 = 兩節二階，雙線性轉換、在 ANC_TRIP_LOW_HZ 預扭曲 (與 scipy butter 相同)。
  *         兩節的 Q 是 4 階 Butterworth 的極點: 1 / (2 cos(pi/8))、1 / (2 cos(3 pi/8)) */
 static void low_design(void)
@@ -218,6 +225,7 @@ static void anc_trip(ANC_Trip_Reason reason)
     trip_hz      = (zc_wt > 0.0f) ? (zc_avg / zc_wt) * (float)ANC_CORE_FS * 0.5f : 0.0f;
     trip_err     = (err_on_init && (err_ref > 0.0f)) ? err_on * err_ref_wt / err_ref : 0.0f;
     trip_low     = low_avg;
+    trip_w2      = w2_last;
     trip_reason  = reason;
 }
 
@@ -242,6 +250,9 @@ static void anc_restart(void)
     y_hold        = 0.0f;
     y_neg         = false;
     low_avg       = 0.0f;   // 低通本身照常延續 (它記錄的是實際送出的 y)
+    w2_acc        = 0.0f;   // W = 0: 保護之四從頭算
+    w2_pos        = 0u;
+    w2_last       = 0.0f;
     out_gain      = 1.0f;
     quiet_samples = 0u;
     out_req       = true;
@@ -318,6 +329,10 @@ void ANC_Init(void)
     low_avg      = 0.0f;
     low_lim      = powf(10.0f, 0.1f * ANC_TRIP_LOW_DBFS);
     trip_low     = 0.0f;
+    w2_acc       = 0.0f;
+    w2_pos       = 0u;
+    w2_last      = 0.0f;
+    trip_w2      = 0.0f;
     wait_samples = ANC_START_DELAY_S * ANC_CORE_FS;
     run_samples  = 0u;
     st_samples   = 0u;
@@ -622,6 +637,30 @@ void ANC_Process_Block(const int *pRxBuf, int *pTxBuf, int count)
             {
                 anc_trip(ANC_TRIP_ERR);
             }
+#if !ANC_TACH
+            // 發散保護之四: W 的能量。W 每個取樣都在更新，一輪 (0.33 ms) 裡混了不同時間的係數，對門檻判斷沒有影響
+            {
+                const float ANC_PM *wp = &w_coeffs[w2_pos];
+                float acc = 0.0f;
+                int j;
+                for (j = 0; j < ANC_TRIP_W2_CHUNK; j++)
+                {
+                    acc += wp[j] * wp[j];
+                }
+                w2_acc += acc;
+                w2_pos += (uint32_t)ANC_TRIP_W2_CHUNK;
+                if (w2_pos >= (uint32_t)ANC_W_TAPS)
+                {
+                    w2_last = w2_acc;
+                    w2_acc  = 0.0f;
+                    w2_pos  = 0u;
+                    if ((w2_last > ANC_TRIP_W2) && (trip_reason == ANC_TRIP_NONE))
+                    {
+                        anc_trip(ANC_TRIP_W);
+                    }
+                }
+            }
+#endif
         }
         if (trip_reason != ANC_TRIP_NONE)
         {
@@ -826,6 +865,7 @@ bool ANC_Get_Trip(ANC_Trip *t)
     t->freq_hz   = trip_hz;
     t->err_db    = (trip_err > 0.0f) ? 10.0f * log10f(trip_err) : -99.0f;
     t->low_dbfs  = (trip_low > 0.0f) ? 10.0f * log10f(trip_low) : -199.0f;
+    t->w2        = trip_w2;
     return true;
 }
 

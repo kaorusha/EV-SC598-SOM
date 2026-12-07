@@ -140,6 +140,21 @@
 #define ANC_TRIP_LOW_HZ         200.0f
 #define ANC_TRIP_LOW_DBFS       -30.0f
 
+// 發散保護之四。2026-12-07 加，因為保護之二會被外面的噪音蒙住:
+// 2026-12-07 15:26 風扇 50% 時旁邊有人在測別的風扇。SW4 關著時保護之二的基準跟著誤差麥升到外面噪音的大小；
+// SW4 一開，0.25 s 內 W2 從 220 變成 44 000，y 頂在限幅約 5 s (防飽和讓樣本不削波)，是經參考麥的回授迴路在 2.66 kHz
+// 自己振盪 (快照 |y/u| 75 dB，x 幾乎等於 F̂y)。外面安靜後保護之二才判定。
+// 做法: W 的能量 sum w^2 (W2，和狀態列、[DIAG] 同一個量) 超過 ANC_TRIP_W2 就判定。和誤差麥的基準、轉速都無關。
+// 每個取樣加 ANC_TRIP_W2_CHUNK 個係數的平方，ANC_W_TAPS / ANC_TRIP_W2_CHUNK 個取樣 (0.33 ms) 比一次。
+// 參考值 ([DIAG] 的 W2，2026-11-30 喇叭旋鈕 +6.5 dB 之後): 正常時 100% 87-293、50% 約 230 (12/02 有外面噪音時到 930)；
+// 30% 還沒有資料 (估計最多約 3000)。發散: 12/04、12/07 降速時判定當下 370-2500 (都是保護之二先判定)，12/07 外面噪音
+// 那次 44 000 (W2 每 0.1 s 約大 10 倍，這個門檻在 SW4 開後約 0.2 s 就會判定)。
+// 只看 2048 階的 W: tach 版 (ANC_TACH) 沒有 W，這項不作用
+// 2026-12-07 自我測試 (門檻暫時 50，100%，旁邊有人測別的風扇): ANC 開始後 6.3 ms 判定，W2 50.1 ([DIAG] 由凍結的 W
+// 算 49.9)。這麼快是因為誤差麥帶通內比平常大 18 dB (別的風扇)，步長跟著變大
+#define ANC_TRIP_W2             10000.0f   // 正常最大 (30% 估計 3000) 的約 3 倍，外面噪音那次 (44 000) 的約 1/4
+#define ANC_TRIP_W2_CHUNK       128
+
 // 喇叭輸出開關 (ANC_Set_Output；按鍵與 ANC_AUTO_OFF_S 都經過它):
 //   - 關: y 在 ANC_SWITCH_FADE_MS 內線性淡出到 0，之後不再算 W 的卷積
 //   - 開: 用停住的 W 淡入，已收斂的音調馬上消掉，不必重新收斂
@@ -167,7 +182,8 @@ typedef enum
     ANC_TRIP_CLIP,      // 持續截斷
     ANC_TRIP_NAN,       // y 變成 NaN (W 已經壞了)
     ANC_TRIP_ERR,       // 參考帶通內的誤差麥比喇叭沒出聲時大 ANC_TRIP_ERR_DB
-    ANC_TRIP_LOW        // 送出的 y 在 ANC_TRIP_LOW_HZ 以下超過 ANC_TRIP_LOW_DBFS
+    ANC_TRIP_LOW,       // 送出的 y 在 ANC_TRIP_LOW_HZ 以下超過 ANC_TRIP_LOW_DBFS
+    ANC_TRIP_W          // W 的能量 sum w^2 超過 ANC_TRIP_W2 (tach 版沒有)
 } ANC_Trip_Reason;
 
 // 判定發散當時的數值 (ANC_Get_Trip)
@@ -180,6 +196,7 @@ typedef struct
     float freq_hz;      // 限幅前 y 的過零率換算的頻率 (發散時 y 幾乎是單音)
     float err_db;       // 參考帶通內的誤差麥比喇叭沒出聲時大幾 dB (ANC_TRIP_ERR 的判定量；-99 = 還沒有基準)
     float low_dbfs;     // 送出的 y 在 ANC_TRIP_LOW_HZ 以下的均方，dBFS (ANC_TRIP_LOW 的判定量)
+    float w2;           // 判定前最後算完的 W 能量 sum w^2 (ANC_TRIP_W 的判定量；tach 版 0)
 } ANC_Trip;
 
 // TDM4 雙端子獨立輸出 (Slot 0,1 -> J18 喇叭端子; Slot 2,3 -> J4/J17 電腦/NI-9234 監聽端子, J4 = J17 經耳機放大):

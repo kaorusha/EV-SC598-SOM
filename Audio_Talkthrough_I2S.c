@@ -2016,6 +2016,10 @@ int main(int argc, char *argv[])
 			   " %.0f dBFS (%.2f s average)\n",
 			   100.0f * ANC_TRIP_CLIP_FRACTION, ANC_TRIP_TAU_S, ANC_TRIP_ERR_DB, ANC_TRIP_ERR_TAU_S,
 			   ANC_TRIP_LOW_HZ, ANC_TRIP_LOW_DBFS, ANC_TRIP_TAU_S);
+#if !ANC_TACH_ON
+		printf(">>> Divergence guard 4: speaker muted if the W energy (sum w^2) passes %g, checked every %.2f ms\n",
+			   ANC_TRIP_W2, 1000.0f * (float)ANC_W_TAPS / (float)ANC_TRIP_W2_CHUNK / (float)ANC_CORE_FS);
+#endif
 #if (ANC_PRINTS_AFTER_START == 0)
 		printf(">>> No status prints while ANC runs (JTAG printf would freeze the output), back after a trip\n");
 #endif
@@ -2198,6 +2202,12 @@ int main(int argc, char *argv[])
 							   " %.2f s average), y before the limit up to %.2f, about %.0f Hz.\n",
 							   trip.seconds, ANC_TRIP_LOW_HZ, trip.low_dbfs, ANC_TRIP_LOW_DBFS, ANC_TRIP_TAU_S,
 							   trip.y_peak, trip.freq_hz);
+					}
+					else if (trip.reason == ANC_TRIP_W)
+					{
+						printf("\n[ANC TRIP] Diverged %.1f s after ANC started: W energy (sum w^2) %.4g over the limit %.4g,"
+							   " y before the limit up to %.2f, about %.0f Hz.\n",
+							   trip.seconds, trip.w2, ANC_TRIP_W2, trip.y_peak, trip.freq_hz);
 					}
 					else
 					{
