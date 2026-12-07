@@ -1096,6 +1096,29 @@ def speed_frames(x, ta, duties):
     return (starts + SEG / 2) / FS - ta, duty, f0, hf, att
 
 
+def speed_offs(t, duty, att):
+    """Output off (SW4) in speed_frames output: [(start, end)] s from the ANC start while no followed tone is
+    SPEED_OFF_DB quieter than its duty's ANC off for at least SPEED_OFF_S. Also returns the SPEED_MED_S running medians
+    of the attenuation that decide it. Used by speed and by anc_video.py."""
+    import warnings
+    med = {k: run_median(v, int(round(SPEED_MED_S / SPEED_HOP)) | 1) for k, v in att.items()}
+    with warnings.catch_warnings():
+        warnings.simplefilter('ignore', RuntimeWarning)
+        best = np.nanmax(np.vstack([med[k] for k in SPEED_LINES]), axis=0)
+    offs, i = [], 0
+    low = (duty >= 0) & (best < SPEED_OFF_DB)
+    while i < t.size:
+        if low[i]:
+            j = i
+            while j + 1 < t.size and low[j + 1]:
+                j += 1
+            if (j - i + 1) * SPEED_HOP >= SPEED_OFF_S:
+                offs.append((float(t[i]), float(t[j] + SPEED_HOP)))
+            i = j
+        i += 1
+    return med, offs
+
+
 def speed(wav=None, refs=(), sim=None, windows=None, signal='fw'):
     """Fan speed changes during a run, e.g. 100 % -> 50 % -> 100 % (2026-12-01): the duty and f0 frame by frame, and
     for every stretch that starts a convergence (the ANC start, a duty change, SW4 on) the steady attenuation of
@@ -1108,7 +1131,6 @@ def speed(wav=None, refs=(), sim=None, windows=None, signal='fw'):
     sim: a tach_sim --save .npz (FxNLMS repo: d = Err without ANC, e_<signal> = simulated Err, start = ANC start)
     analysed the same way; the duties' ANC-off levels come from d in `windows` ("a-b,c-d" s, one per duty, the
     first is where the ANC starts). It also gives "vs d": e against d at the same time, as tach_sim's tables do."""
-    import warnings
     if sim is None:
         base, x, meta, log = load_run(wav)
         ta = meta['anc_start_s'] if 'anc_start_s' in meta else find_anc_start(x, log, meta['runner_start_s'],
@@ -1129,22 +1151,8 @@ def speed(wav=None, refs=(), sim=None, windows=None, signal='fw'):
         att_d = speed_frames(d, ta, duties)[4]
     labels = [chr(ord('A') + i) for i in range(len(duties))]
     t, duty, f0, hf, att = speed_frames(x, ta, duties)
-    med = {k: run_median(v, int(round(SPEED_MED_S / SPEED_HOP)) | 1) for k, v in att.items()}
+    med, offs = speed_offs(t, duty, att)
     pmean = lambda v: float(np.mean(10 ** (-v / 10)))   # noqa: E731  power re ANC off, from dB of attenuation
-    with warnings.catch_warnings():
-        warnings.simplefilter('ignore', RuntimeWarning)
-        best = np.nanmax(np.vstack([med[k] for k in SPEED_LINES]), axis=0)
-    offs, i = [], 0
-    low = (duty >= 0) & (best < SPEED_OFF_DB)
-    while i < t.size:
-        if low[i]:
-            j = i
-            while j + 1 < t.size and low[j + 1]:
-                j += 1
-            if (j - i + 1) * SPEED_HOP >= SPEED_OFF_S:
-                offs.append((float(t[i]), float(t[j] + SPEED_HOP)))
-            i = j
-        i += 1
     ev, cur, last = [dict(kind='ANC start', t0=0.0, t_in=float(t[0]))], None, None
     for i in np.flatnonzero(duty >= 0):
         if cur is not None and duty[i] != cur:
