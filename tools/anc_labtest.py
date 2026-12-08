@@ -53,6 +53,13 @@ in the log), ANC on ends 0.5 s before the trip, since the guard muted the speake
 give run a --timeout that covers the ANC start (about 31 s after the runner start), ANC_AUTO_OFF_S and the
 diagnostics dump that follows.
 
+Two corrections can be set by hand in the run's .json; analyze, report and everything else that calls measure() then
+use them: "anc_start_s" (the ANC start in s of the recording) and "exclude_s", stretches to leave out of every ANC-on
+window and on / off stretch, as [[from, to], ...] in s from the ANC start. Use exclude_s for an output off the edge
+finder missed, e.g. an SW4 off during which one followed tone stayed down because the fan changed: 1208 fan100 603
+had f0 back at its ANC-off level for +32.5..+37.7 s, so "exclude_s": [[32.3, 38.7]] (0.2 s before the fall, 1 s after
+the rise, like the detected ones).
+
 Output switches (SW4 output off/on, SW3 restart) leave no line in the log: the firmware prints nothing while ANC runs.
 They show in the recording instead. The tones that ANC reduced go back to their ANC-off level while the output is off
 and come down again when it is on. switch_analysis follows the envelopes of those tones (complex demodulation, 20 Hz
@@ -714,10 +721,12 @@ def measure(wav, f0=None, buttons=None):
     else:
         win[after_key] = (t_trip + 1.0, dur - 1.0)   # status prints are back: skip frozen stretches
     win = {k: v for k, v in win.items() if v[1] - v[0] >= 3.0}
-    excl = sw.get('exclude', [])   # output switched off (SW4, a restart's dip): not ANC on
+    manual = [(float(a), float(b)) for a, b in meta.get('exclude_s', [])]   # by hand in the .json, s re the ANC start
+    by_hand = [(ta + a, ta + b) for a, b in manual]
+    excl = list(sw.get('exclude', [])) + by_hand   # output switched off (SW4, a restart's dip): not ANC on
     spec, nseg, res = {'ANC off': p_off}, {'ANC off': n_off}, {}
     for k, (a, b) in list(win.items()):
-        _, p, n = mean_psd(x, a, b, skip_frozen=(k == after_key), exclude=() if k == after_key else excl)
+        _, p, n = mean_psd(x, a, b, skip_frozen=(k == after_key), exclude=by_hand if k == after_key else excl)
         if n == 0:
             del win[k]
             continue
@@ -731,7 +740,7 @@ def measure(wav, f0=None, buttons=None):
         for state, a, b in sw['segments']:
             if b - a < 2.0:
                 continue
-            _, p, n = mean_psd(x, a, b)
+            _, p, n = mean_psd(x, a, b, exclude=by_hand)
             if n:
                 c = components(f, p, f0)
                 segs.append((state, a, b, n, {q: 10 * np.log10(c_off[q] / max(c[q], 1e-30)) for q in COMPONENTS}))
@@ -754,7 +763,16 @@ def measure(wav, f0=None, buttons=None):
     return dict(base=base, meta=meta, log=log, dur=dur, t_r=t_r, t_x=t_x, ta=ta, ta_how=ta_how, t_trip=t_trip,
                 stop_label=stop_label, stop_text=stop_text, f=f, f0=f0, f0_text=f0_text, c_off=c_off, win=win,
                 spec=spec, nseg=nseg, res=res, on_key=on_key, tt=np.array(tt),
-                rows={q: rows[:, i] for i, q in enumerate(COMPONENTS)}, sw=sw, segs=segs, contrast=contrast)
+                rows={q: rows[:, i] for i, q in enumerate(COMPONENTS)}, sw=sw, segs=segs, contrast=contrast,
+                manual=manual)
+
+
+def manual_text(m):
+    """The exclude_s line for the .txt files, or None."""
+    if not m['manual']:
+        return None
+    return ('Left out by hand ("exclude_s" in the .json, s re the ANC start): '
+            + ', '.join(f'{a:+.1f}..{b:+.1f}' for a, b in m['manual']))
 
 
 def analyze(wav, f0=None, buttons=None):
@@ -763,9 +781,11 @@ def analyze(wav, f0=None, buttons=None):
     L = [f'{Path(wav).name}: {m["dur"]:.1f} s; runner start {t_r:.2f} s, exit {m["t_x"]:.2f} s',
          f'ANC start {ta:.2f} s (runner + {ta - t_r:.2f} s): {m["ta_how"]}', f'Notes: {meta.get("notes", "")}',
          m['f0_text'],
-         f'ANC off: {ta - 10.5:.1f}-{ta - 0.5:.1f} s, {m["nseg"]["ANC off"]} segments of 0.5 s without frozen stretches',
-         'Attenuation, off - on (dB, above 0 = quieter); tones = power within +-6 Hz:',
-         '  window                          ' + ''.join(f'{c:>11s}' for c in COMPONENTS)]
+         f'ANC off: {ta - 10.5:.1f}-{ta - 0.5:.1f} s, {m["nseg"]["ANC off"]} segments of 0.5 s without frozen stretches']
+    if manual_text(m):
+        L.append(manual_text(m))
+    L += ['Attenuation, off - on (dB, above 0 = quieter); tones = power within +-6 Hz:',
+          '  window                          ' + ''.join(f'{c:>11s}' for c in COMPONENTS)]
     for k, (a, b) in m['win'].items():
         L.append(f'  {k:22s} {a:6.1f}-{b:6.1f}' + ''.join(f'{m["res"][k][q]:+11.1f}' for q in COMPONENTS))
     if m['t_trip'] is not None:
@@ -1649,6 +1669,8 @@ def report(wavs, labels=None, f0s=None, out=None, name='anc_lab', title=None):
               f'  ANC start {m["ta"]:.2f} s: {m["ta_how"]}',
               f'  ANC off {m["ta"] - 10.5:.1f}-{m["ta"] - 0.5:.1f} s ({m["nseg"]["ANC off"]} segments of 0.5 s); '
               f'ANC on = {m["on_key"]} {a:.1f}-{b:.1f} s ({m["nseg"][m["on_key"]]} segments)']
+        if manual_text(m):
+            L.append('  ' + manual_text(m))
         if m['t_trip'] is not None:
             L.append(f'  {m["stop_text"]}; ANC on ends 0.5 s before it.')
     w = max(len(l) for l in labels)
