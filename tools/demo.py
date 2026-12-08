@@ -9,6 +9,9 @@ ANC, then leave the US205 to REW for the live Err spectrum.
                                             steps 1-6: new S/F files; the board is left running the silent bridge
   python tools/demo.py anc [--notes "..."]  steps 7-8 with the S/F files there are now
   python tools/demo.py review <npz> [...]   the step 5 checks for earlier pathmeas.py results (silent)
+  python tools/demo.py bridge [--cces DIR]  steps 1-2 only: the board runs the PathMeasure bridge for pathmeas.py
+                                            runs of your own (e.g. S with someone in front, for the simulation);
+                                            nothing is measured or exported, the S/F files stay as they are
 
 Setup as in the lab: J17 -> L/R split cable, one leg in the US205 mic input; J18 Right -> speaker amp; EZ-KIT debug
 USB to the laptop. Two cabling states, prompted at each step:
@@ -529,6 +532,22 @@ def cmd_paths(a):
     print('\nThe board runs the bridge (silent while the US205 output is muted). Next: python tools/demo.py anc')
 
 
+def cmd_bridge(a):
+    problems, out_name, vol = check(a, ('pathmeasure',))
+    if problems:
+        sys.exit('Not starting: fix the PROBLEM lines first.')
+    ensure_muted(out_name, vol)
+    folder = pm.DATA_ROOT / datetime.date.today().isoformat()
+    folder.mkdir(parents=True, exist_ok=True)
+    ask('Load the PathMeasure build (this stops whatever the board runs now):\n'
+        '  - the first load since the board was powered up pops loudly while the codecs start: keep the speaker amp\n'
+        '    OFF for that one (a reload over a running program gives only a small click)')
+    load_bridge(a.cces, folder / f"{datetime.date.today():%m%d} bridge {time.strftime('%H%M')} PathMeasure load.log")
+    print('\nThe board runs the bridge (silent while the US205 output is muted). Measure with\n'
+          '  python tools/us205_mute.py run -- --path S --levels -9 --length 2M --repeats 2 --tag <tag> --notes "..."\n'
+          'which unmutes the US205 output for the sweeps only. Nothing is exported: export_paths.py does that.')
+
+
 def cmd_anc(a):
     problems, _, _ = check(a, ('release',))
     if problems:
@@ -567,9 +586,12 @@ def main():
     sub.add_parser('anc', parents=[common], help='load ANC with the S/F files, record its start, hand over')
     r = sub.add_parser('review', help='the S/F checks for earlier pathmeas.py results')
     r.add_argument('npz', nargs='+')
+    b = sub.add_parser('bridge', help='load the PathMeasure bridge only, for pathmeas.py runs that are not exported')
+    b.add_argument('--cces', help='CrossCore Embedded Studio folder (default: CCES_ROOT)')
     a = ap.parse_args()
     try:
-        {'check': cmd_check, 'all': cmd_all, 'paths': cmd_paths, 'anc': cmd_anc, 'review': cmd_review}[a.cmd](a)
+        {'check': cmd_check, 'all': cmd_all, 'paths': cmd_paths, 'anc': cmd_anc, 'review': cmd_review,
+         'bridge': cmd_bridge}[a.cmd](a)
     except KeyboardInterrupt:      # us205_mute.py mutes the US205 output again however pathmeas.py ends
         sys.exit('\nStopped. If ANC was started, SW4 switches its output off.')
 
