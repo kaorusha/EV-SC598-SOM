@@ -9,6 +9,12 @@ first, then the board.
 The first program load after a board power-up makes a loud pop while the codecs start: keep the speaker amp off during
 that load and switch it on before ANC starts (ANC_START_DELAY_S after boot). A reload gives only a small click.
 
+While run records, a REC clock line counts the time in the recording (from the samples recorded so far, so it is the
+time in the .wav) and says what runs: the wait, ANC on (start estimated), the runner exit. Do the events of a test
+(a door, people, sounds) by this clock instead of a stopwatch, and put their times in --notes. When the runner fails
+(e.g. "Failed passing JTAG loop test", rc not 0) the clock line and the last line of the run say so: such a run has
+no ANC.
+
   python tools/anc_labtest.py check                      silent: build time, US205, Windows volume, input level now
   python tools/anc_labtest.py run --name "1117 ANC fan100 band400-1500" [--timeout 100] [--notes "..."] [--cces DIR]
                                   [--buttons]            pushbutton test: SW4 / SW3 edges and convergence (below)
@@ -96,6 +102,7 @@ import os
 import re
 import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
 
@@ -233,6 +240,57 @@ def check(sd, listen_s=2.0, dxe=DXE):
     return ok_build, dict(device=dev_in['name'], windows_volume=vol, build=build, dev_index=dev_in['index'])
 
 
+def mmss(t):
+    """Seconds as m:ss."""
+    return f'{int(t // 60)}:{int(t % 60):02d}'
+
+
+class Clock:
+    """The recording clock of run: one terminal line, rewritten 5 times a second, with the time in the recording (from
+    the samples recorded so far, so it is the time in the .wav) and what runs. Do the events of a test by it instead of
+    a stopwatch. Off when the output is not a terminal."""
+    WIDTH = 70   # the line must not wrap, or \r cannot rewrite it
+
+    def __init__(self, pos, anc_at, out=None, on=None):
+        self.pos, self.anc_at = pos, anc_at
+        self.out = out or sys.stdout
+        self.on = self.out.isatty() if on is None else on
+        self.state = None   # what runs, once the runner has exited (set by say)
+        self.lock = threading.Lock()
+        self.halt = threading.Event()
+        self.thread = threading.Thread(target=self._loop, daemon=True)
+
+    def line(self):
+        t = self.pos[0] / FS
+        what = self.state or (f'wait, ANC starts about {mmss(self.anc_at)}' if t < self.anc_at
+                              else f'ANC on since about {mmss(self.anc_at)}')
+        return f'\r  >>> REC {mmss(t)}  | {what}'.ljust(self.WIDTH)
+
+    def _loop(self):
+        while not self.halt.wait(0.2):
+            with self.lock:
+                self.out.write(self.line())
+                self.out.flush()
+
+    def start(self):
+        if self.on:
+            self.thread.start()
+
+    def say(self, text, state=None):
+        """Print text on lines of its own (the clock goes on below it); state: what the clock line says from now."""
+        with self.lock:
+            self.state = state or self.state
+            self.out.write(('\n' if self.on else '') + text + '\n')
+            self.out.flush()
+
+    def stop(self):
+        if self.thread.is_alive():
+            self.halt.set()
+            self.thread.join()
+            self.out.write(self.line() + '\n')
+            self.out.flush()
+
+
 def run(a):
     runner, preload = cces_paths(a.cces)
     sd = pm.import_sounddevice()
@@ -265,11 +323,14 @@ def run(a):
 
     cmd = runner_cmd(runner, preload, a.timeout, dxe)
     t_wall0 = time.time()
-    print(f'Recording from {time.strftime("%H:%M:%S")}; runner at +{PRE_S:.0f} s, program about '
-          f'+{PRE_S + PROG_AFTER_RUNNER:.0f} s, ANC about +{PRE_S + ANC_AFTER_RUNNER:.0f} s:',
-          subprocess.list2cmdline(cmd))
+    anc_at = PRE_S + ANC_AFTER_RUNNER
+    print('Runner:', subprocess.list2cmdline(cmd))
+    print(f'Recording from {time.strftime("%H:%M:%S")}; runner at {mmss(PRE_S)}, program about '
+          f'{mmss(PRE_S + PROG_AFTER_RUNNER)}, ANC about {mmss(anc_at)}. The REC clock below is the time in the .wav:')
+    clock = Clock(pos, anc_at)
     with sd.InputStream(device=dev_index, channels=1, samplerate=FS, dtype='float32', latency=pm.LATENCY_S,
                         extra_settings=sd.WasapiSettings(exclusive=True), callback=cb):
+        clock.start()
         time.sleep(PRE_S)
         t_start = time.perf_counter()
         wall_start = time.strftime('%Y-%m-%d %H:%M:%S')
@@ -280,8 +341,16 @@ def run(a):
         except subprocess.TimeoutExpired as e:
             out, rc = f'{e.stdout or ""}{e.stderr or ""}\n[anc_labtest] runner timed out', None
         t_exit = time.perf_counter()
-        print(f'Runner exited ({rc}) after {t_exit - t_start:.1f} s; recording {AFTER_S:.0f} s more (ANC runs on)')
+        t_rec = pos[0] / FS
+        if rc == 0:
+            clock.say(f'Runner exited (0) after {t_exit - t_start:.1f} s; recording {AFTER_S:.0f} s more (ANC runs on)',
+                      f'runner exited {mmss(t_rec)}, ANC runs on, ends {mmss(t_rec + AFTER_S)}')
+        else:
+            clock.say(f'RUNNER FAILED ({rc}) after {t_exit - t_start:.1f} s: this build did not run, so the run has no '
+                      f'ANC (see the .log). Recording {AFTER_S:.0f} s more, then run it again.',
+                      f'RUNNER FAILED ({rc}): no ANC, run again')
         time.sleep(AFTER_S)
+    clock.stop()
     n = pos[0]
     ends = np.array([m[0] for m in marks], float)
     perf = np.array([m[1] for m in marks], float)
@@ -301,6 +370,8 @@ def run(a):
     analyze(Path(str(base) + '.wav'))
     if Path(str(base) + ' snapshot.txt').exists():
         diag(Path(str(base) + '.wav'))
+    if rc != 0:
+        print(f'\n*** RUNNER FAILED ({rc}): "{base.name}" has no ANC. Run it again with another --name. ***')
 
 
 # ---------------------------------------------------------------- analysis
