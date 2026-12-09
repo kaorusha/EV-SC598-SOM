@@ -151,7 +151,8 @@ to the terms of the associated Analog Devices License Agreement.
 
 /* ANC status line (APP_MODE_ANC), printed from main loop with the meters above every PEAK_METER_CALLBACKS:
  *   wait/run = ANC off for ANC_START_DELAY_S after boot (y = 0, anc_fxnlms.h), then on
- *   trip     = the divergence guard muted the speaker until SW3 or a reboot (ANC_TRIP_*, anc_fxnlms.h; see [ANC TRIP])
+ *   trip     = the divergence guard muted the speaker until the automatic restart, SW3 or a reboot (ANC_TRIP_*,
+ *              ANC_AUTO_RESTART_*, anc_fxnlms.h; see [ANC TRIP] and [ANC AUTO])
  *   t        = seconds since ANC started (negative while waiting: seconds to go)
  *   ref, err = rms of the raw Ref / Err core samples, dB re ADC full scale (20 log10 rms). Fan on, ANC off: compare
  *              with the 8/4 NI-9234 recordings converted to board units (100% duty about -44 / -63 dB)
@@ -177,9 +178,10 @@ to the terms of the associated Analog Devices License Agreement.
 /* Carrier pushbuttons and LEDs (EV-SOMCRR-EZKIT), ANC mode. No printf on a press, since ANC is running.
  *   - SW4 (silkscreen PB2): speaker output off / on (ANC_Set_Output: 50 ms fade; W frozen while off, so the converged
  *     W cancels again at once). Ignored after a divergence trip.
- *   - SW3 (PB1): restart ANC (ANC_Restart: W = 0, guard re-armed, output fades in), also after a trip.
- *   - LED9 (LED1_KIT): output on, blinking during the ANC_START_DELAY_S wait. LED10 (LED2_KIT): divergence trip.
- *     LED7 (LED3_KIT): blinks while the main loop runs.
+ *   - SW3 (PB1): restart ANC (ANC_Restart: W = 0, guard re-armed, output fades in), also after a trip. It also takes
+ *     the place of a pending automatic restart and clears their count (ANC_AUTO_RESTART_*, anc_fxnlms.h).
+ *   - LED9 (LED1_KIT): output on, blinking during the ANC_START_DELAY_S wait. LED10 (LED2_KIT): divergence trip,
+ *     blinking while an automatic restart is pending. LED7 (LED3_KIT): blinks while the main loop runs.
  * Wiring (carrier schematic p. 10 and 17, SOM schematic p. 12; checked 2026-11-18): SW3 -> RC + 74LVC14A inverter ->
  * bus switch U19 -> PUSHBUTTON_1 -> SoM interface B (J3) pin 50 "GPIO1" -> PD_00. SW4 -> U20 -> PUSHBUTTON_2 -> pin 52
  * "GPIO2" -> PH_00. (The carrier manual says SW4 = GPIO1; the schematic has SW3.) LED1/2/3_KIT -> pins 88/90/92
@@ -191,6 +193,16 @@ to the terms of the associated Analog Devices License Agreement.
  * level at start-up as idle and prints it; pressed = the other level. Do not hold a button during the start. */
 #define ANC_BUTTONS             1
 #define ANC_BUTTONS_ON          (ANC_BUTTONS && ANC_STATUS_ON)   /* polled in the status loop of main() */
+
+/* Automatic restart after a divergence trip (ANC_AUTO_RESTART_*, anc_fxnlms.h), done by the status loop of main():
+ * ANC_AUTO_RESTART_S s after the [ANC TRIP] and [DIAG] report it prints [ANC AUTO] (y is still 0) and calls
+ * ANC_Restart, as SW3 does */
+#define ANC_AUTO_RESTART_ON     ((ANC_AUTO_RESTART_S > 0u) && (APP_MODE == APP_MODE_ANC))
+#if ANC_BUTTONS_ON
+#define ANC_RESTART_HOW         "press SW3 to restart ANC (W = 0), or reboot"
+#else
+#define ANC_RESTART_HOW         "reboot to run ANC again"
+#endif
 
 /* S-hat / F-hat measured on site (2026-11-19, for the demo script). At start-up, before the SPORTs run, ANC mode reads
  * ANC_PATH_FILE_S / _F from the host PC over JTAG (Host_Path) and uses them instead of the compiled-in second_path.h /
@@ -723,6 +735,12 @@ static void Diag_Report(void)
 }
 #endif
 
+#if ANC_AUTO_RESTART_ON
+/* 1 while an automatic restart is pending after a trip (main loop only: the trip report sets it, the restart or SW3
+ * clears it); Buttons_Poll blinks LED10 meanwhile */
+static int g_AutoPending = 0;
+#endif
+
 #if ANC_BUTTONS_ON
 /* Pushbuttons and LEDs (ANC_BUTTONS): GPIO registers written directly, only the bits of our pins (SET/CLR registers) */
 #define PORT_REG_(p, r)         pREG_PORT##p##_##r
@@ -829,7 +847,13 @@ static int Buttons_Poll(void)
 	st = ANC_Get_State();
 	LED_SET(LED_OUTPUT_PORT, LED_OUTPUT_PIN,
 			(st == ANC_STATE_ON) || ((st == ANC_STATE_WAIT) && (((g_BtnPolls / LED_BLINK_POLLS) & 1u) != 0u)));
+#if ANC_AUTO_RESTART_ON
+	/* Blinking: an automatic restart is pending. Steady: it is up to SW3 */
+	LED_SET(LED_TRIP_PORT, LED_TRIP_PIN,
+			(st == ANC_STATE_TRIPPED) && (!g_AutoPending || (((g_BtnPolls / LED_BLINK_POLLS) & 1u) != 0u)));
+#else
 	LED_SET(LED_TRIP_PORT, LED_TRIP_PIN, st == ANC_STATE_TRIPPED);
+#endif
 	LED_SET(LED_ALIVE_PORT, LED_ALIVE_PIN, ((g_BtnPolls / LED_BLINK_POLLS) & 1u) != 0u);
 	return restarted;
 }
@@ -2027,6 +2051,11 @@ int main(int argc, char *argv[])
 		printf(">>> Output switched off %u s after the ANC start (ANC_AUTO_OFF_S), W frozen; it stays off\n",
 			   ANC_AUTO_OFF_S);
 #endif
+#if ANC_AUTO_RESTART_ON
+		printf(">>> After a divergence trip: automatic restart (W = 0) after %u s muted; a trip within %u s of the last"
+			   " start counts as in a row, and after %u restarts in a row it stays muted (ANC_AUTO_RESTART_*)\n",
+			   ANC_AUTO_RESTART_S, ANC_AUTO_RESTART_GOOD_S, ANC_AUTO_RESTART_MAX);
+#endif
 #if ANC_BUTTONS_ON
 		printf(">>> Buttons: SW4 = speaker output off/on (W kept), SW3 = restart ANC (W = 0); "
 			   "LED9 = output on, LED10 = divergence trip, LED7 = alive\n");
@@ -2155,6 +2184,10 @@ int main(int argc, char *argv[])
 		int runPrints = 0;   /* prints since ANC started */
 		int tripPrinted = 0; /* [ANC TRIP] is out; the periodic prints come back (the speaker is muted) */
 		int offPrinted = 0;  /* [ANC OFF] (ANC_AUTO_OFF_S) is out; the periodic prints come back (the output stays off) */
+#if ANC_AUTO_RESTART_ON
+		unsigned autoTries = 0u;  /* automatic restarts in a row (ANC_AUTO_RESTART_MAX); SW3 sets it back to 0 */
+		uint32_t autoFrom = 0u;   /* TestCallbackCount when the trip report was out: the restart wait counts from here */
+#endif
 #endif
 #if ENABLE_CYCLE_METER
 		cycle_t lastStamp;
@@ -2175,6 +2208,10 @@ int main(int argc, char *argv[])
 					tripPrinted = 0;
 					offPrinted  = 0;
 					runPrints   = 0;
+#if ANC_AUTO_RESTART_ON
+					autoTries     = 0u;   /* a person restarted it: the automatic restarts count from 0 again */
+					g_AutoPending = 0;
+#endif
 				}
 			}
 #endif
@@ -2216,7 +2253,24 @@ int main(int argc, char *argv[])
 							   trip.seconds, 100.0f * trip.clip_frac, ANC_SAFE_OUTPUT_LIMIT, ANC_TRIP_TAU_S,
 							   trip.y_peak, trip.freq_hz);
 					}
-#if ANC_BUTTONS_ON
+#if ANC_AUTO_RESTART_ON
+					if (trip.seconds >= (float)ANC_AUTO_RESTART_GOOD_S)
+					{
+						autoTries = 0u;   /* ANC ran long enough since the last (re)start: not in a row */
+					}
+					g_AutoPending = (autoTries < ANC_AUTO_RESTART_MAX) ? 1 : 0;
+					if (g_AutoPending)
+					{
+						printf("[ANC TRIP] Speaker muted (y = 0), W frozen. Automatic restart %u/%u in %u s"
+							   " (ANC_AUTO_RESTART_S).\n\n", autoTries + 1u, ANC_AUTO_RESTART_MAX, ANC_AUTO_RESTART_S);
+					}
+					else
+					{
+						printf("[ANC TRIP] Speaker muted (y = 0), W frozen. Tripped again within %u s after each of %u automatic"
+							   " restarts (ANC_AUTO_RESTART_MAX), so it stays muted: " ANC_RESTART_HOW ".\n\n",
+							   ANC_AUTO_RESTART_GOOD_S, ANC_AUTO_RESTART_MAX);
+					}
+#elif ANC_BUTTONS_ON
 					printf("[ANC TRIP] Speaker muted (y = 0), W frozen. Press SW3 to restart ANC (W = 0), or reboot.\n\n");
 #else
 					printf("[ANC TRIP] Speaker muted (y = 0), W frozen. Reboot to run ANC again.\n\n");
@@ -2226,8 +2280,37 @@ int main(int argc, char *argv[])
 					Diag_Report();
 #endif
 					tripPrinted = 1;
+#if ANC_AUTO_RESTART_ON
+					autoFrom = TestCallbackCount;
+#endif
 				}
 			}
+#if ANC_AUTO_RESTART_ON
+			/* Automatic restart (ANC_AUTO_RESTART_*, anc_fxnlms.h): ANC_AUTO_RESTART_S s of callbacks after the trip
+			 * report, do what SW3 does. A JTAG halt stops the callbacks too, so the wait is time the core ran with the
+			 * speaker muted (the guard 2 baseline is updated meanwhile). The print comes first, while y is still 0 */
+			if (g_AutoPending && tripPrinted
+				&& ((uint32_t)(TestCallbackCount - autoFrom) >= ANC_AUTO_RESTART_S * CALLBACKS_PER_S))
+			{
+				g_AutoPending = 0;
+				autoTries++;
+				/* #n = TestCallbackCount, the same counter as the [ANC #n] status lines */
+				printf("[ANC AUTO] Restart %u/%u (#%u): W = 0, guards re-armed, output fades in.\n", autoTries,
+					   ANC_AUTO_RESTART_MAX, TestCallbackCount);
+				fflush(stdout);
+				if (ANC_Restart())
+				{
+					tripPrinted = 0;
+					offPrinted  = 0;
+					runPrints   = 0;
+				}
+				else
+				{
+					printf("[ANC AUTO] Restart failed: the audio interrupt did not take it. Still muted.\n");
+					fflush(stdout);
+				}
+			}
+#endif
 			/* Timed switch-off (ANC_AUTO_OFF_S): ANC_Get_Auto_Off waits until the output has faded out and stayed 0 */
 			if (!offPrinted && !tripPrinted)
 			{

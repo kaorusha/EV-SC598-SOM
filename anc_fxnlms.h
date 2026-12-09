@@ -171,6 +171,19 @@
 // CCES_runner 結束後核心照跑也不會無人看管地繼續 ANC。0 = 不關
 #define ANC_AUTO_OFF_S      0u
 
+// 判定後自動重新開始 (2026-12-08 加，給開放空間的 demo: 關門、拍手、旁邊的機器讓發散保護判定後，不必等人按 SW3)。
+// main loop (Audio_Talkthrough_I2S.c) 印完 [ANC TRIP] 與 [DIAG] 之後，喇叭再靜音 ANC_AUTO_RESTART_S 秒，然後做和 SW3
+// 一樣的事 (ANC_Restart: W = 0、發散保護重新啟用、輸出淡入)。這段等待只算核心在跑的時間 (JTAG 印字暫停核心時不算)；
+// 接著除錯器時，[DIAG] 寫快照檔的時間另外加上去。靜音期間發散保護之二的基準照常更新 (ANC_TRIP_ERR_REF_TAU_S 平均)，
+// 所以重新開始時比的是當下的環境。
+// 連續重來的上限: 上次 (重新) 開始後不到 ANC_AUTO_RESTART_GOOD_S 秒又判定，算連續；連續重來 ANC_AUTO_RESTART_MAX 次
+// 之後再判定就維持靜音，要按 SW3 (例如 2026-12-07 那種一直在的外來噪音，每次重來約 0.2 s 就又被保護之四擋下)。
+// 按 SW3 次數歸零。等待自動重來時 LED10 (判定) 閃爍，不再自動重來時恆亮。
+// 0 = 關: 判定後一直靜音到按 SW3 (2026-12-08 以前的做法)
+#define ANC_AUTO_RESTART_S       5u
+#define ANC_AUTO_RESTART_MAX     3u
+#define ANC_AUTO_RESTART_GOOD_S  60u
+
 typedef enum
 {
     ANC_STATE_WAIT = 0, // ANC_START_DELAY_S 的等待期間
