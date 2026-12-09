@@ -136,6 +136,7 @@ COMB_MAX = 4000.0           # fan_f0: lines k f0 up to here count in the harmoni
 COMB_MIN_DB = 3.0           # fan_f0: a line counts with its dB over the running median beyond this (less: against)
 BLADE_ORDER = 6             # fan_f0: the strongest fan lines are the multiples of 6 f0 (blade pass) at every duty
 TONE_HW = 6.0              # tone level = power within +-TONE_HW Hz
+FROZEN_TOTAL_DB = 10.0     # time course: a window whose total is this far under ANC off is J17 L frozen (a dump)
 SEG = int(0.5 * FS)        # PSD segment and hop
 HOP = int(0.25 * FS)
 COMPONENTS = ('f0', '2 f0', '5 f0', '6 f0', '400-560 Hz', '7-12 kHz', 'total')
@@ -781,8 +782,9 @@ def measure(wav, f0=None, buttons=None):
     sw = switch_analysis(x, ta, f0, log['band'], dur, {'guard trip': log['trip_s'], 'timed switch-off': log['off_s']},
                          buttons)
     stops = []   # (time in the recording, marker label, window after it, text)
-    for s, lab, key, after, what in ((log['trip_s'], 'guard trip', 'guard trip', 'after the trip (muted)',
-                                      'The guard tripped'),
+    for s, lab, key, after, what in ((log['trip_s'], 'guard trip', 'guard trip',
+                                      'after trip (+ restart)' if log['auto'] else   # [ANC AUTO]: ANC again
+                                      'after the trip (muted)', 'The guard tripped'),
                                      (log['off_s'], 'switch-off', 'timed switch-off', 'after the switch-off',
                                       'The output was switched off')):
         if s is not None:   # the firmware counts from the last (re)start; switch_analysis knows the restarts
@@ -824,7 +826,10 @@ def measure(wav, f0=None, buttons=None):
         if pool['on'][1] and pool['off'][1]:
             c_on, c_of = (components(f, pool[s][0] / pool[s][1], f0) for s in ('on', 'off'))
             contrast = {q: 10 * np.log10(c_of[q] / max(c_on[q], 1e-30)) for q in COMPONENTS}
-    # time course: 2 s windows, 1 s hop; status prints freeze J17 L before the ANC start and after a trip
+    # time course: 2 s windows, 1 s hop; status prints freeze J17 L before the ANC start and after a trip. The
+    # diagnostics dump after a trip freezes it for many seconds in a row: a window that lies wholly in it is not caught
+    # by skip_frozen (its median is frozen too) and would read as 20-40 dB of attenuation. ANC lowers the total by a
+    # few dB at most, so a window with the total over FROZEN_TOTAL_DB under its ANC-off level is left out
     tt, rows = [], []
     for a in np.arange(ta - 10.0, dur - 2.0, 1.0):
         if ta - 2.0 < a < ta:
@@ -833,6 +838,8 @@ def measure(wav, f0=None, buttons=None):
         if n == 0:
             continue
         c = components(f, p, f0)
+        if 10 * np.log10(c_off['total'] / max(c['total'], 1e-30)) > FROZEN_TOTAL_DB:
+            continue
         tt.append(a + 1.0 - ta)
         rows.append([10 * np.log10(c_off[q] / max(c[q], 1e-30)) for q in COMPONENTS])
     rows = np.array(rows).reshape(-1, len(COMPONENTS))
@@ -1878,9 +1885,11 @@ def report_time(plt, runs, labels, names, path):
                             gridspec_kw={'width_ratios': spans})
     lo, hi = -9.0, 24.0
     for ax, m, lab in zip(axs[0], runs, labels):
+        breaks = np.flatnonzero(np.diff(m['tt']) > 2.5) + 1   # windows left out (frozen J17 L): a gap, not a line
         for q, c in C_TIME.items():
             v = m['rows'][q]
-            ax.plot(m['tt'], v, color=c, lw=1.8 if q != 'total' else 1.4, label=names[q])
+            ax.plot(np.insert(m['tt'].astype(float), breaks, np.nan), np.insert(v.astype(float), breaks, np.nan),
+                    color=c, lw=1.8 if q != 'total' else 1.4, label=names[q])
             if len(v):
                 lo, hi = min(lo, float(v.min()) - 2), max(hi, float(v.max()) + 2)
         ax.axvline(0, color='#555555', lw=0.9, ls='--')
