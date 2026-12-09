@@ -53,7 +53,9 @@ off - on in dB (above 0 = quieter) for the fan tones f0, 2 f0, 5 f0, 6 f0 (power
 in the log), ANC on ends 0.5 s before the trip, since the guard muted the speaker there. A timed switch-off
 (ANC_AUTO_OFF_S, "[ANC OFF] Output switched off ... s after ANC started") ends it the same way. With ANC_AUTO_OFF_S,
 give run a --timeout that covers the ANC start (about 31 s after the runner start), ANC_AUTO_OFF_S and the
-diagnostics dump that follows.
+diagnostics dump that follows. The automatic restart after a trip (ANC_AUTO_RESTART_S, "[ANC AUTO] Restart ...")
+brings ANC back a few seconds later, but ANC on still ends at the first trip; the log summary lists the [ANC AUTO]
+lines.
 
 Two corrections can be set by hand in the run's .json; analyze, report and everything else that calls measure() then
 use them: "anc_start_s" (the ANC start in s of the recording) and "exclude_s", stretches to leave out of every ANC-on
@@ -406,6 +408,7 @@ def parse_log(text):
                 waits=[float(v) for v in WAIT_RE.findall(text)],
                 trip=[l for l in lines if '[ANC TRIP]' in l],
                 off=[l for l in lines if '[ANC OFF]' in l],
+                auto=[l for l in lines if '[ANC AUTO]' in l],
                 diag=sum(1 for l in lines if l.startswith('[DIAG] t=')),
                 band=(int(band[1]), int(band[2])) if band else None,
                 trip_s=float(trip[1]) if trip else None,
@@ -805,6 +808,8 @@ def analyze(wav, f0=None, buttons=None):
     L.append('  ' + ('; '.join(log['trip']) if log['trip'] else 'no [ANC TRIP] line while the runner was attached'))
     if log['off']:
         L.append('  ' + '; '.join(log['off']))
+    if log['auto']:
+        L.append('  ' + '; '.join(log['auto']))
     if log['diag']:
         L.append(f'  {log["diag"]} [DIAG] lines: run "anc_labtest.py diag" on this wav')
     txt = '\n'.join(L)
