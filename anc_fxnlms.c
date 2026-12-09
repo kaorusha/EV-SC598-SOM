@@ -114,6 +114,21 @@ static uint32_t w2_pos  = 0u;                  // 下一個要加的係數
 static float    w2_last = 0.0f;                // 上一輪算完的 W2
 static volatile float trip_w2 = 0.0f;          // 判定當時的 w2_last
 
+// 突發聲閘門 (anc_fxnlms.h 的 ANC_GATE_*): 帶通內誤差麥均方的快平均比保護之二的平均大 ANC_GATE_DB 時，保護之二的平均
+// 不算這些取樣，ANC_GATE_W 時 W 也停住。只在保護之二累計時 (輸出完全打開) 判斷
+#if ANC_GATE
+#define ANC_GATE_FAST_ALPHA (1.0f / (ANC_GATE_FAST_TAU_S * (float)ANC_CORE_FS))
+#define ANC_GATE_HOLD_N     ((uint32_t)ANC_GATE_HOLD_MS * (uint32_t)ANC_CORE_FS / 1000u)
+#define ANC_GATE_MAX_N      ((uint32_t)ANC_GATE_MAX_MS * (uint32_t)ANC_CORE_FS / 1000u)
+static float    gate_fast  = 0.0f;   // 快平均 (每個取樣都跑，等待期間也是)
+static float    gate_lim   = 1.0f;   // 10^(ANC_GATE_DB / 10)，ANC_Init 算
+static uint32_t gate_hold  = 0u;     // 快平均回到門檻下之後還要關的取樣數
+static uint32_t gate_len   = 0u;     // 這次已經連續關了幾個取樣 (到 ANC_GATE_MAX_N 就放開)
+static bool     gate_armed = true;   // 到上限放開後是 false，等快平均回到門檻下才重新啟用
+#endif
+static volatile uint32_t gate_events  = 0u;   // 這次 (重新) 開始後關過幾次 (ANC_Get_Gate)
+static volatile uint32_t gate_samples = 0u;   // 一共關了幾個取樣
+
 /** @brief 4 階 Butterworth 低通 = 兩節二階，雙線性轉換、在 ANC_TRIP_LOW_HZ 預扭曲 (與 scipy butter 相同)。
  *         兩節的 Q 是 4 階 Butterworth 的極點: 1 / (2 cos(pi/8))、1 / (2 cos(3 pi/8)) */
 static void low_design(void)
@@ -262,6 +277,13 @@ static void anc_restart(void)
     off_seconds   = 0.0f;
     auto_off_done = false;
     err_on_init   = false;  // 誤差麥的平均從基準重新起算 (基準本身保留: 它只在喇叭沒出聲時更新)
+#if ANC_GATE
+    gate_hold     = 0u;     // 突發聲閘門打開；快平均照常延續 (它記錄的是實際的誤差麥)
+    gate_len      = 0u;
+    gate_armed    = true;
+#endif
+    gate_events   = 0u;
+    gate_samples  = 0u;
 #if ANC_DIAG
     diag_snap_idx = 0u;
     diag_snap_n   = 0u;
@@ -333,6 +355,15 @@ void ANC_Init(void)
     w2_pos       = 0u;
     w2_last      = 0.0f;
     trip_w2      = 0.0f;
+#if ANC_GATE
+    gate_fast    = 0.0f;
+    gate_lim     = powf(10.0f, 0.1f * ANC_GATE_DB);
+    gate_hold    = 0u;
+    gate_len     = 0u;
+    gate_armed   = true;
+#endif
+    gate_events  = 0u;
+    gate_samples = 0u;
     wait_samples = ANC_START_DELAY_S * ANC_CORE_FS;
     run_samples  = 0u;
     st_samples   = 0u;
@@ -504,6 +535,10 @@ void ANC_Process_Block(const int *pRxBuf, int *pTxBuf, int count)
         float e_band = d_n;
 #endif
         float e2_band = e_band * e_band;
+#if ANC_GATE
+        gate_fast += ANC_GATE_FAST_ALPHA * (e2_band - gate_fast);   // 突發聲閘門的快平均 (4b 比)
+        bool gated = false;   // 突發聲閘門關著: 保護之二的平均不算這個取樣 (4b)，ANC_GATE_W 時 W 也不更新 (9.)
+#endif
 
 #if !ANC_TACH
         // 3. 雙鏡像更新參考訊號歷史緩衝區
@@ -628,7 +663,38 @@ void ANC_Process_Block(const int *pRxBuf, int *pTxBuf, int count)
                 err_on      = (err_ref_wt > 0.0f) ? err_ref / err_ref_wt : e2_band;
                 err_on_init = true;
             }
-            err_on += ANC_ERR_ALPHA * (e2_band - err_on);
+#if ANC_GATE
+            // 突發聲閘門 (anc_fxnlms.h 的 ANC_GATE_*): 快平均比這裡的平均大 ANC_GATE_DB 就關上，回到門檻下再關
+            // ANC_GATE_HOLD_MS；連續關到 ANC_GATE_MAX_MS 就放開 (一直很大，不是突發聲)，等回到門檻下才重新啟用
+            {
+                bool loud = (gate_fast > gate_lim * err_on);
+                if (!gate_armed)
+                {
+                    gate_armed = !loud;
+                }
+                else if (loud || (gate_hold > 0u))
+                {
+                    if (gate_len == 0u) gate_events++;
+                    gate_hold = loud ? ANC_GATE_HOLD_N : (gate_hold - 1u);
+                    gated     = true;
+                    gate_samples++;
+                    if (++gate_len >= ANC_GATE_MAX_N)
+                    {
+                        gate_armed = false;
+                        gate_hold  = 0u;
+                        gate_len   = 0u;
+                    }
+                }
+                else
+                {
+                    gate_len = 0u;
+                }
+            }
+            if (!gated)
+#endif
+            {
+                err_on += ANC_ERR_ALPHA * (e2_band - err_on);
+            }
             if (clip_avg > ANC_TRIP_CLIP_FRACTION)
             {
                 anc_trip(ANC_TRIP_CLIP);
@@ -746,8 +812,14 @@ void ANC_Process_Block(const int *pRxBuf, int *pTxBuf, int count)
         //    漏洩累積後每 ANC_LEAK_INTERVAL 個取樣統一套用，防止阻帶發散
         if (wait_samples == 0u)
         {
-            // 判定發散後 W 停住，保留當時的值；輸出關閉與淡入淡出期間也停住 (誤差麥聽不到完整的輸出)
-            if ((trip_reason == ANC_TRIP_NONE) && on_req && (sw_gain >= 1.0f))
+            // 判定發散後 W 停住，保留當時的值；輸出關閉與淡入淡出期間也停住 (誤差麥聽不到完整的輸出)。
+            // ANC_GATE_W: 突發聲閘門關著時也停住 (4b)
+#if ANC_GATE && ANC_GATE_W
+            bool learn = !gated;
+#else
+            bool learn = true;
+#endif
+            if ((trip_reason == ANC_TRIP_NONE) && on_req && (sw_gain >= 1.0f) && learn)
             {
 #if ANC_TACH
                 anc_tach_update(e_n);   // tach 版: 各階 w_k -= e C_k exp(-j k phi)，漏洩也在裡面 (anc_tach.c)
@@ -915,6 +987,13 @@ bool ANC_Get_Auto_Off(float *seconds)
     if (!auto_off_done || !ANC_Output_Quiet()) return false;
     *seconds = off_seconds;
     return true;
+}
+
+/** @brief 突發聲閘門 (ANC_GATE) 這次 (重新) 開始後關過幾次、一共幾 ms。判定或關閉後保護之二不再累計，數字就停住 */
+void ANC_Get_Gate(uint32_t *events, float *ms)
+{
+    *events = gate_events;
+    *ms     = (float)gate_samples * (1000.0f / (float)ANC_CORE_FS);
 }
 
 #if ANC_DIAG

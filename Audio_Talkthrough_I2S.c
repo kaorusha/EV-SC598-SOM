@@ -204,6 +204,13 @@ to the terms of the associated Analog Devices License Agreement.
 #define ANC_RESTART_HOW         "reboot to run ANC again"
 #endif
 
+/* Transient gate (ANC_GATE_*, anc_fxnlms.h): banner text; the trip and timed switch-off reports print its count */
+#if ANC_GATE_W
+#define ANC_GATE_W_TEXT         " and W stops learning"
+#else
+#define ANC_GATE_W_TEXT         ""
+#endif
+
 /* S-hat / F-hat measured on site (2026-11-19, for the demo script). At start-up, before the SPORTs run, ANC mode reads
  * ANC_PATH_FILE_S / _F from the host PC over JTAG (Host_Path) and uses them instead of the compiled-in second_path.h /
  * feedback_path.h; tools/export_paths.py --runtime writes them (measurements/ is gitignored, the headers stay the
@@ -2044,6 +2051,11 @@ int main(int argc, char *argv[])
 		printf(">>> Divergence guard 4: speaker muted if the W energy (sum w^2) passes %g, checked every %.2f ms\n",
 			   ANC_TRIP_W2, 1000.0f * (float)ANC_W_TAPS / (float)ANC_TRIP_W2_CHUNK / (float)ANC_CORE_FS);
 #endif
+#if ANC_GATE
+		printf(">>> Transient gate: while the Err in the ref band (%.0f ms average) is %.0f dB over guard 2's average, and"
+			   " %u ms after, guard 2 skips it" ANC_GATE_W_TEXT "; at most %u ms in a row (ANC_GATE_*)\n",
+			   1000.0f * ANC_GATE_FAST_TAU_S, ANC_GATE_DB, ANC_GATE_HOLD_MS, ANC_GATE_MAX_MS);
+#endif
 #if (ANC_PRINTS_AFTER_START == 0)
 		printf(">>> No status prints while ANC runs (JTAG printf would freeze the output), back after a trip\n");
 #endif
@@ -2253,6 +2265,15 @@ int main(int argc, char *argv[])
 							   trip.seconds, 100.0f * trip.clip_frac, ANC_SAFE_OUTPUT_LIMIT, ANC_TRIP_TAU_S,
 							   trip.y_peak, trip.freq_hz);
 					}
+#if ANC_GATE
+					{
+						uint32_t gateN;
+						float gateMs;
+						ANC_Get_Gate(&gateN, &gateMs);
+						printf("[ANC TRIP] Transient gate (ANC_GATE): closed %u times, %.0f ms in all, since ANC started.\n",
+							   gateN, gateMs);
+					}
+#endif
 #if ANC_AUTO_RESTART_ON
 					if (trip.seconds >= (float)ANC_AUTO_RESTART_GOOD_S)
 					{
@@ -2317,8 +2338,18 @@ int main(int argc, char *argv[])
 				float offSeconds;
 				if (ANC_Get_Auto_Off(&offSeconds))
 				{
-					printf("\n[ANC OFF] Output switched off %.1f s after ANC started (ANC_AUTO_OFF_S), W frozen.\n\n",
+					printf("\n[ANC OFF] Output switched off %.1f s after ANC started (ANC_AUTO_OFF_S), W frozen.\n",
 						   offSeconds);
+#if ANC_GATE
+					{
+						uint32_t gateN;
+						float gateMs;
+						ANC_Get_Gate(&gateN, &gateMs);
+						printf("[ANC OFF] Transient gate (ANC_GATE): closed %u times, %.0f ms in all, since ANC started.\n",
+							   gateN, gateMs);
+					}
+#endif
+					printf("\n");
 					fflush(stdout);
 #if ANC_DIAG_REPORT
 					Diag_Report();

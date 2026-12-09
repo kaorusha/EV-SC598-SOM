@@ -158,6 +158,28 @@
 #define ANC_TRIP_W2             10000.0f   // 正常最大 (30% 估計 3000) 的約 3 倍，外面噪音那次 (44 000) 的約 1/4
 #define ANC_TRIP_W2_CHUNK       128
 
+// 突發聲閘門。2026-12-09 加，因為拍手會讓發散保護之二誤判:
+// 2026-12-09 14:29 開放空間事件測試 (1209 ANC fan100 event sounds) 第一下拍手就判定: 帶通內誤差麥 10-20 ms 大了 28 dB，
+// 1 s 平均一下子超過基準 +2 dB。當時 W2 87 (正常)、y 只有風扇音，是誤判；自動重來前靜音約 21 s。同一天的說話、0.5 m 的
+// 手機音樂，人從 0.5 m 走過、站在 0.3 / 0.1 m 都沒有判定，W 也沒有變大。
+// 做法: 帶通內誤差麥的均方另以 ANC_GATE_FAST_TAU_S 平均 (快)，比保護之二的 1 s 平均 (慢) 大 ANC_GATE_DB 以上時閘門關上，
+// 回到門檻下之後再關 ANC_GATE_HOLD_MS。關著時保護之二的平均不算這些取樣；ANC_GATE_W 1 時 W 也停止更新 (不學拍手)。
+// 門檻 (12/09 的錄音，快 5 ms 對慢 1 s): 拍手 +22.7 dB (超過 12 dB 的時間 15 ms)；說話 +7.3、手機音樂 +7.4、人走動 +8.1、
+// 沒有開關門的那次 +6.1，平常 +3.5..+5.3 dB。12 dB 兩邊都留 4 dB 以上。拍手後的殘響那次看不到 (判定後錄音凍住)，
+// ANC_GATE_HOLD_MS 是估計。2026-12-09 15:10 實測 (1209 ANC fan100 event claps / door3，門離誤差麥 2 m): 拍手、拍桌子、
+// 關門都沒有判定，閘門每次關 103-226 ms (用錄音重算)，風扇音 0.2-0.3 s 內回到原來的大小。
+// 一直很大的就不是突發聲 (例如旁邊突然開了一台大聲的機器): 閘門連續關 ANC_GATE_MAX_MS 就放開，照常更新，等快平均回到
+// 門檻下才重新啟用；還是太大的話由保護之二判斷。
+// 代價: W 停住 20 ms 內就失去大半的消音 (FxNLMS 模擬，2026-12-09)，所以關的時間要短；拍手後會短暫聽到風扇音。
+// main loop 在 [ANC TRIP]、[ANC OFF] 印這次 (重新) 開始後閘門關過幾次、一共幾 ms (ANC_Get_Gate)。
+// ANC_GATE_W 0 = W 照常更新，閘門只管保護之二 (實驗室 A/B 用)。ANC_GATE 0 = 沒有閘門 (2026-12-09 以前的做法)
+#define ANC_GATE                1
+#define ANC_GATE_DB             12.0f
+#define ANC_GATE_FAST_TAU_S     0.005f
+#define ANC_GATE_HOLD_MS        100u
+#define ANC_GATE_MAX_MS         500u
+#define ANC_GATE_W              1
+
 // 喇叭輸出開關 (ANC_Set_Output；按鍵與 ANC_AUTO_OFF_S 都經過它):
 //   - 關: y 在 ANC_SWITCH_FADE_MS 內線性淡出到 0，之後不再算 W 的卷積
 //   - 開: 用停住的 W 淡入，已收斂的音調馬上消掉，不必重新收斂
@@ -287,6 +309,8 @@ bool ANC_Restart(void);                 // 重新開始: W 歸零、解除發散
 ANC_State ANC_Get_State(void);
 bool ANC_Output_Quiet(void);            // 輸出已關、淡出完並維持 0 ANC_TRIP_QUIET_MS: 這時 printf 不會讓輸出卡住
 bool ANC_Get_Auto_Off(float *seconds);  // ANC_AUTO_OFF_S 已關掉輸出且已歸零時回傳 true，並填入關閉時 ANC 啟動後的秒數
+void ANC_Get_Gate(uint32_t *events, float *ms);   // 突發聲閘門 (ANC_GATE) 這次 (重新) 開始後關過幾次、一共幾 ms；
+                                                  // ANC_GATE 0 時都是 0 (main loop 呼叫)
 #if ANC_DIAG
 uint32_t ANC_Diag_History(const ANC_Diag_Rec **ring);             // 已記錄的筆數；第 i 筆在 ring[i % ANC_DIAG_HIST]
 uint32_t ANC_Diag_Snapshot(const float **sig, uint32_t *oldest);  // 快照的有效取樣數；訊號 s 的第 j 個在
