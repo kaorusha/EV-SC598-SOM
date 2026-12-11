@@ -25,7 +25,7 @@ How:
   nothing there; a fixed 20.0 kHz line is in the lab). Each 1024-sample frame (every 10 ms) scores a comb; the path
   is found by dynamic programming (Viterbi) with f0 moving at most 2 % per frame, because a single frame can score a
   subharmonic as high as f0. With the run's `speed.npz` (anc_labtest speed) the path is held within 2 % of each
-  stretch's f0 except from 1 s before a duty change to 0.5 s after the speed tool sees the new duty: at 50 % only
+  stretch's f0 except from 0.3 s before a duty change to 0.5 s after the speed tool sees the new duty: at 50 % only
   18 f0 stands out in a short frame, and 1.5 f0 fits it too.
   Checked against the tach (2026-12-11, 11/25 NIDAQ 50 -> 100 % step): error median -0.14 %, at most -1.3 % (0.25 s
   mean) in the fastest part of the step; (f0)^5 through the guard's 1 s average within 0.22 dB.
@@ -115,10 +115,10 @@ def track_f0(x, fs, f_init, a, b, hop=0.01, anchor_fn=None, min_hz=LINES_FROM_HZ
 
 
 def speed_anchor(sp, ta):
-    """anchor_fn from a run's `speed.npz` (times re the ANC start): free (NaN) from 1 s before each duty change to
-    0.5 s after its first frame at the new duty; elsewhere the median f0 of the stretch's frames at its duty. (Holding
-    only frames whose duty is the same for +-1 s left 2 s gaps around single unclassified frames, where the path
-    went to 1.5 f0: 12/01 D' +136 s.)"""
+    """anchor_fn from a run's `speed.npz` (times re the ANC start): free (NaN) from 0.3 s before each duty change
+    to 0.5 s after its first frame at the new duty; elsewhere the median f0 of the stretch's frames at its duty.
+    (Holding only frames whose duty is the same for +-1 s left 2 s gaps around single unclassified frames, where the
+    path went to 1.5 f0: 12/01 D' +136 s; freeing 1 s before a change let it go there for 0.7 s: 12/11 Tach run.)"""
     z = np.load(sp)
     st, sd, sf = z['t'], z['duty'], z['f0']
     ev = [(float(t), str(k)) for t, k in zip(z['ev_t0'], z['ev_kind'])]
@@ -126,7 +126,7 @@ def speed_anchor(sp, ta):
     free = []
     for t0, to in chg:
         after = np.flatnonzero((st > t0) & (sd == to))
-        free.append((t0 - 1.0, (st[after[0]] if after.size else t0 + 5.0) + 0.5))
+        free.append((t0 - 0.3, (st[after[0]] if after.size else t0 + 5.0) + 0.5))
     bounds = [-np.inf] + [t for t, _ in chg] + [np.inf]
     f_st = []
     for b0, b1 in zip(bounds[:-1], bounds[1:]):
