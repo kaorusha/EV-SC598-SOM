@@ -19,7 +19,7 @@ measurements/anc_paths/second_path.bin when it passes the firmware's checks (Loa
 second_path.h. The file stores that S-hat's FNV-1a hash and the firmware refuses a table made for another S-hat, so
 run this again after every new S-hat (export_paths.py S ... --runtime, or a new second_path.h).
 
-  python tools/tach_table.py [--orders 1,5,6] [--tau 0.02] [--max-db 3] [--band 150-4000] [--f0 100-700] [--step 0.5]
+  python tools/tach_table.py [--orders 1,5,6,12] [--tau 0.02] [--max-db 3] [--band 150-4000] [--f0 125-625] [--step 0.5]
                              [--s-hat FILE] [--out FILE]
 
 File format: anc_tach.h. The printout gives, every --every Hz of f0, the step scale s, the predicted largest
@@ -179,18 +179,23 @@ def write(path, f0, C, orders, tau, max_db, band, h, note):
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument('--orders', default='1,5,6',
-                    help='fan orders k, comma separated (default 1,5,6; 5 f0 left out in 1,6 was the loudest '
-                         'fan tone left with the tach build, 2026-12-10)')
+    ap.add_argument('--orders', default='1,5,6,12',
+                    help='fan orders k, comma separated (default 1,5,6,12: 5 f0 left out in 1,6 was the loudest fan '
+                         'tone left with the tach build, 2026-12-10; 12 f0 is the strongest line in the 400-4000 Hz band '
+                         'at 50 %% duty and is on only while 12 f0 lies in --band, i.e. f0 <= 333 Hz, 2026-12-11)')
     ap.add_argument('--tau', type=float, default=0.02, help='time constant of every order before the scaling, s '
                                                            '(default 0.02, as tach_sim)')
     ap.add_argument('--max-db', type=float, default=SENS_MAX_DB,
                     help=f'largest amplification allowed anywhere, dB (default {SENS_MAX_DB:g})')
     ap.add_argument('--band', default='150-4000', help='an order is on while k f0 lies in this band, Hz')
-    ap.add_argument('--f0', default='100-700', help='f0 range of the table, Hz (default 100-700)')
+    ap.add_argument('--f0', default='125-625',
+                    help='f0 range of the table, Hz (default 125-625: 20 %% duty, 133 Hz, to 100 %%, up to 604 Hz seen; '
+                         'outside it every order fades off. 4 orders over 100-700 Hz at 0.5 Hz would be 9608 floats, '
+                         'over the firmware\'s 8192)')
     ap.add_argument('--step', type=float, default=0.5,
-                    help='f0 step between rows, Hz (default 0.5: order 6 stays within 6 deg of the exact step at any f0; '
-                         '1 Hz leaves up to 17 deg next to a notch of S-hat)')
+                    help='f0 step between rows, Hz (default 0.5: with the firmware\'s linear interpolation order 12 stays '
+                         'within 17 deg of the exact step at any f0, the worst next to the S-hat notch near 1.54 kHz, and '
+                         'order 6 within 6 deg; 1 Hz leaves up to 37 deg on order 12, 2026-12-11)')
     ap.add_argument('--every', type=float, default=50.0, help='print a row every this many Hz of f0')
     ap.add_argument('--s-hat', help='S-hat file (.bin or .h); default: what the firmware loads. The firmware refuses a '
                                     'table made for any other S-hat, so this is for offline checks')
