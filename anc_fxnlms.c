@@ -109,18 +109,19 @@ static volatile float trip_scale = 1.0f;   // 判定當時基準放大的倍數 
 #define ANC_ERR_F0_REF_HZ 600.0f   // 只為了讓 q 在 1 附近
 static float q_ref = 0.0f, q_ref_wt = 0.0f, q_on = 0.0f;
 static volatile float trip_q_on = 0.0f, trip_q_ref = 0.0f;   // 判定當時的 q_on、量基準時的 q
+static float q_last_f0 = -1.0f, q_last = 0.0f;                // 上次算 q 的 f0 和 q (powf 只在 f0 變了時算)
 
-/** @brief 轉速代理 q = (f0 / ANC_ERR_F0_REF_HZ)^ANC_TRIP_ERR_F0_EXP；tach 沒鎖定 (f0 = 0) 時 0 */
+/** @brief 轉速代理 q = (f0 / ANC_ERR_F0_REF_HZ)^ANC_TRIP_ERR_F0_EXP；tach 沒鎖定 (f0 = 0) 時 0。
+ *         anc_tach_f0 只在 tach 的上升緣更新 (100% 每秒約 1200 次)，其他取樣沿用上次的 q */
 static inline float err_f0_q(void)
 {
-    float r = anc_tach_f0() * (1.0f / ANC_ERR_F0_REF_HZ);
-    float q = r;
-    int k;
-    for (k = 1; k < ANC_TRIP_ERR_F0_EXP; k++)
+    float f0 = anc_tach_f0();
+    if (f0 != q_last_f0)
     {
-        q *= r;
+        q_last_f0 = f0;
+        q_last    = (f0 > 0.0f) ? powf(f0 * (1.0f / ANC_ERR_F0_REF_HZ), ANC_TRIP_ERR_F0_EXP) : 0.0f;
     }
-    return q;
+    return q_last;
 }
 #endif
 
@@ -413,6 +414,8 @@ void ANC_Init(void)
     q_on         = 0.0f;
     trip_q_on    = 0.0f;
     trip_q_ref   = 0.0f;
+    q_last_f0    = -1.0f;
+    q_last       = 0.0f;
 #endif
     low_design();
     low_avg      = 0.0f;

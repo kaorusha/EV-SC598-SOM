@@ -1,6 +1,6 @@
 """Replay the divergence guard 2 (and the transient gate) on a lab recording, with the guard's baseline fixed (the
 Release build) or scaled with the fan speed as (f0 / f0 at the baseline)^P, two-sided or up-only (the Tach build:
-ANC_TRIP_ERR_F0, up-only, P = ANC_TRIP_ERR_F0_EXP = 5, since 2026-12-11; FxNLMS tach_sim.py --base-f0-exp).
+ANC_TRIP_ERR_F0, up-only, P = ANC_TRIP_ERR_F0_EXP = 5.5 since 2026-12-11 (5 before); FxNLMS tach_sim.py --base-f0-exp).
 
 Guard 2 only looks at the Err in the ref band (400-4000 Hz) against the speaker-silent baseline, and the recording
 (US205 on J17 L) is the core's Err, so the guard can be replayed on any anc_labtest run, also on runs whose fan speed

@@ -2048,7 +2048,7 @@ int main(int argc, char *argv[])
 			   100.0f * ANC_TRIP_CLIP_FRACTION, ANC_TRIP_TAU_S, ANC_TRIP_ERR_DB, ANC_TRIP_ERR_TAU_S,
 			   ANC_TRIP_LOW_HZ, ANC_TRIP_LOW_DBFS, ANC_TRIP_TAU_S);
 #if ANC_TRIP_ERR_F0
-		printf(">>> Guard 2 follows the fan: its baseline is raised by (f0 / f0 when it was taken)^%d while the fan runs"
+		printf(">>> Guard 2 follows the fan: its baseline is raised by (f0 / f0 when it was taken)^%g while the fan runs"
 			   " faster (tach f0), never lowered (ANC_TRIP_ERR_F0)\n", ANC_TRIP_ERR_F0_EXP);
 #endif
 #if !ANC_TACH_ON
