@@ -96,7 +96,61 @@ static float err_ref_wt  = 0.0f;    // ... 和同樣平均的 1 (err_ref / err_r
 static float err_on      = 0.0f;    // ANC 全開時的平均，每次 (重新) 開始從基準起算
 static bool  err_on_init = false;
 static float err_lim     = 1.0f;    // 10^(ANC_TRIP_ERR_DB / 10)，ANC_Init 算
-static volatile float trip_err = 0.0f;   // 判定當時 err_on / 基準
+static volatile float trip_err   = 0.0f;   // 判定當時 err_on / 基準 (ANC_TRIP_ERR_F0 時是放大後的基準)
+static volatile float trip_scale = 1.0f;   // 判定當時基準放大的倍數 (ANC_TRIP_ERR_F0；沒有時 1)
+
+// 保護之二的基準跟著轉速 (anc_fxnlms.h 的 ANC_TRIP_ERR_F0): q = (f0 / ANC_ERR_F0_REF_HZ)^ANC_TRIP_ERR_F0_EXP。
+// 基準期間和 err_ref 同樣平均 (q_ref / q_ref_wt = 量基準時的 q)，ANC 全開時和 err_on 同樣平均 (q_on)。
+// tach 沒鎖定 (f0 = 0，q = 0) 時兩個都不更新
+#if ANC_TRIP_ERR_F0
+#if !ANC_TACH
+#error "ANC_TRIP_ERR_F0 needs the tach f0 (ANC_TACH 1)"
+#endif
+#define ANC_ERR_F0_REF_HZ 600.0f   // 只為了讓 q 在 1 附近
+static float q_ref = 0.0f, q_ref_wt = 0.0f, q_on = 0.0f;
+static volatile float trip_q_on = 0.0f, trip_q_ref = 0.0f;   // 判定當時的 q_on、量基準時的 q
+
+/** @brief 轉速代理 q = (f0 / ANC_ERR_F0_REF_HZ)^ANC_TRIP_ERR_F0_EXP；tach 沒鎖定 (f0 = 0) 時 0 */
+static inline float err_f0_q(void)
+{
+    float r = anc_tach_f0() * (1.0f / ANC_ERR_F0_REF_HZ);
+    float q = r;
+    int k;
+    for (k = 1; k < ANC_TRIP_ERR_F0_EXP; k++)
+    {
+        q *= r;
+    }
+    return q;
+}
+#endif
+
+/** @brief 保護之二: 帶通內誤差麥的平均比基準大 ANC_TRIP_ERR_DB。ANC_TRIP_ERR_F0 時基準乘上
+ *         max(q_on / 量基準時的 q, 1) (交叉相乘，不用除法)；基準期間 tach 鎖定的時間不夠 (q_ref_wt <= 0.5) 時不放大 */
+static inline bool err_over(void)
+{
+#if ANC_TRIP_ERR_F0
+    if ((q_ref_wt > 0.5f) && (q_ref > 0.0f))
+    {
+        float qn = q_on * q_ref_wt;               // q_on / 量基準時的 q = qn / q_ref
+        float qm = (qn > q_ref) ? qn : q_ref;     // 只往上
+        return err_on * err_ref_wt * q_ref > err_lim * err_ref * qm;
+    }
+#endif
+    return err_on * err_ref_wt > err_lim * err_ref;
+}
+
+/** @brief 基準放大的倍數 max(q_on / 量基準時的 q, 1)，判定時記下 (沒有 ANC_TRIP_ERR_F0 時 1) */
+static float err_scale(void)
+{
+#if ANC_TRIP_ERR_F0
+    if ((q_ref_wt > 0.5f) && (q_ref > 0.0f))
+    {
+        float s = q_on * q_ref_wt / q_ref;
+        return (s > 1.0f) ? s : 1.0f;
+    }
+#endif
+    return 1.0f;
+}
 
 // 發散保護之三 (anc_fxnlms.h 的 ANC_TRIP_LOW_*): 實際送出的 y 經 4 階 Butterworth 低通後的均方。
 // 低通每個取樣都跑 (關閉、淡出時輸入是 0)，平均只在輸出完全打開時累計
@@ -238,7 +292,12 @@ static void anc_trip(ANC_Trip_Reason reason)
     trip_clip    = clip_avg;
     trip_peak    = y_hold;
     trip_hz      = (zc_wt > 0.0f) ? (zc_avg / zc_wt) * (float)ANC_CORE_FS * 0.5f : 0.0f;
-    trip_err     = (err_on_init && (err_ref > 0.0f)) ? err_on * err_ref_wt / err_ref : 0.0f;
+    trip_scale   = err_on_init ? err_scale() : 1.0f;
+    trip_err     = (err_on_init && (err_ref > 0.0f)) ? err_on * err_ref_wt / (err_ref * trip_scale) : 0.0f;
+#if ANC_TRIP_ERR_F0
+    trip_q_on    = err_on_init ? q_on : 0.0f;
+    trip_q_ref   = (q_ref_wt > 0.0f) ? q_ref / q_ref_wt : 0.0f;
+#endif
     trip_low     = low_avg;
     trip_w2      = w2_last;
     trip_reason  = reason;
@@ -347,6 +406,14 @@ void ANC_Init(void)
     err_on_init  = false;
     err_lim      = powf(10.0f, 0.1f * ANC_TRIP_ERR_DB);
     trip_err     = 0.0f;
+    trip_scale   = 1.0f;
+#if ANC_TRIP_ERR_F0
+    q_ref        = 0.0f;
+    q_ref_wt     = 0.0f;
+    q_on         = 0.0f;
+    trip_q_on    = 0.0f;
+    trip_q_ref   = 0.0f;
+#endif
     low_design();
     low_avg      = 0.0f;
     low_lim      = powf(10.0f, 0.1f * ANC_TRIP_LOW_DBFS);
@@ -535,6 +602,9 @@ void ANC_Process_Block(const int *pRxBuf, int *pTxBuf, int count)
         float e_band = d_n;
 #endif
         float e2_band = e_band * e_band;
+#if ANC_TRIP_ERR_F0
+        float q_n = err_f0_q();   // 轉速代理，給保護之二的平均 (4b) 和基準 (4d)；tach 沒鎖定時 0 (不更新)
+#endif
 #if ANC_GATE
         gate_fast += ANC_GATE_FAST_ALPHA * (e2_band - gate_fast);   // 突發聲閘門的快平均 (4b 比)
         bool gated = false;   // 突發聲閘門關著: 保護之二的平均不算這個取樣 (4b)，ANC_GATE_W 時 W 也不更新 (9.)
@@ -661,6 +731,9 @@ void ANC_Process_Block(const int *pRxBuf, int *pTxBuf, int count)
             if (!err_on_init)
             {
                 err_on      = (err_ref_wt > 0.0f) ? err_ref / err_ref_wt : e2_band;
+#if ANC_TRIP_ERR_F0
+                q_on        = (q_ref_wt > 0.0f) ? q_ref / q_ref_wt : q_n;   // 轉速代理也從量基準時的值起算
+#endif
                 err_on_init = true;
             }
 #if ANC_GATE
@@ -694,12 +767,18 @@ void ANC_Process_Block(const int *pRxBuf, int *pTxBuf, int count)
 #endif
             {
                 err_on += ANC_ERR_ALPHA * (e2_band - err_on);
+#if ANC_TRIP_ERR_F0
+                if (q_n > 0.0f)
+                {
+                    q_on += ANC_ERR_ALPHA * (q_n - q_on);   // 同樣的平均，基準才能照風扇聲的變化放大
+                }
+#endif
             }
             if (clip_avg > ANC_TRIP_CLIP_FRACTION)
             {
                 anc_trip(ANC_TRIP_CLIP);
             }
-            else if ((err_ref_wt > 0.5f) && (err_on * err_ref_wt > err_lim * err_ref))
+            else if ((err_ref_wt > 0.5f) && err_over())
             {
                 anc_trip(ANC_TRIP_ERR);
             }
@@ -762,6 +841,13 @@ void ANC_Process_Block(const int *pRxBuf, int *pTxBuf, int count)
         {
             err_ref    += ANC_ERR_REF_ALPHA * (e2_band - err_ref);
             err_ref_wt += ANC_ERR_REF_ALPHA * (1.0f - err_ref_wt);
+#if ANC_TRIP_ERR_F0
+            if (q_n > 0.0f)   // 量基準時的轉速 (ANC_TRIP_ERR_F0)
+            {
+                q_ref    += ANC_ERR_REF_ALPHA * (q_n - q_ref);
+                q_ref_wt += ANC_ERR_REF_ALPHA * (1.0f - q_ref_wt);
+            }
+#endif
         }
 
         // 4e. 發散保護之三 (anc_fxnlms.h 的 ANC_TRIP_LOW_*): 實際送出的 y 經低通後的均方。低通每個取樣都跑，
@@ -936,6 +1022,14 @@ bool ANC_Get_Trip(ANC_Trip *t)
     t->y_peak    = trip_peak;
     t->freq_hz   = trip_hz;
     t->err_db    = (trip_err > 0.0f) ? 10.0f * log10f(trip_err) : -99.0f;
+    t->err_base_db = (trip_scale > 1.0f) ? 10.0f * log10f(trip_scale) : 0.0f;
+#if ANC_TRIP_ERR_F0
+    t->f0_hz      = (trip_q_on > 0.0f) ? ANC_ERR_F0_REF_HZ * powf(trip_q_on, 1.0f / (float)ANC_TRIP_ERR_F0_EXP) : 0.0f;
+    t->f0_base_hz = (trip_q_ref > 0.0f) ? ANC_ERR_F0_REF_HZ * powf(trip_q_ref, 1.0f / (float)ANC_TRIP_ERR_F0_EXP) : 0.0f;
+#else
+    t->f0_hz      = 0.0f;
+    t->f0_base_hz = 0.0f;
+#endif
     t->low_dbfs  = (trip_low > 0.0f) ? 10.0f * log10f(trip_low) : -199.0f;
     t->w2        = trip_w2;
     return true;

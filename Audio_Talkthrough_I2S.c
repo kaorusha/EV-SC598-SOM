@@ -2047,6 +2047,10 @@ int main(int argc, char *argv[])
 			   " %.0f dBFS (%.2f s average)\n",
 			   100.0f * ANC_TRIP_CLIP_FRACTION, ANC_TRIP_TAU_S, ANC_TRIP_ERR_DB, ANC_TRIP_ERR_TAU_S,
 			   ANC_TRIP_LOW_HZ, ANC_TRIP_LOW_DBFS, ANC_TRIP_TAU_S);
+#if ANC_TRIP_ERR_F0
+		printf(">>> Guard 2 follows the fan: its baseline is raised by (f0 / f0 when it was taken)^%d while the fan runs"
+			   " faster (tach f0), never lowered (ANC_TRIP_ERR_F0)\n", ANC_TRIP_ERR_F0_EXP);
+#endif
 #if !ANC_TACH_ON
 		printf(">>> Divergence guard 4: speaker muted if the W energy (sum w^2) passes %g, checked every %.2f ms\n",
 			   ANC_TRIP_W2, 1000.0f * (float)ANC_W_TAPS / (float)ANC_TRIP_W2_CHUNK / (float)ANC_CORE_FS);
@@ -2244,6 +2248,11 @@ int main(int argc, char *argv[])
 						printf("\n[ANC TRIP] Diverged %.1f s after ANC started: Err in the ref band %.1f dB louder than with"
 							   " the speaker off (%.1f s average), y before the limit up to %.2f, about %.0f Hz.\n",
 							   trip.seconds, trip.err_db, ANC_TRIP_ERR_TAU_S, trip.y_peak, trip.freq_hz);
+#if ANC_TRIP_ERR_F0
+						printf("[ANC TRIP] Guard 2's baseline raised %.1f dB for the fan: f0 %.0f Hz in its average, %.0f Hz"
+							   " when the baseline was taken (ANC_TRIP_ERR_F0).\n",
+							   trip.err_base_db, trip.f0_hz, trip.f0_base_hz);
+#endif
 					}
 					else if (trip.reason == ANC_TRIP_LOW)
 					{

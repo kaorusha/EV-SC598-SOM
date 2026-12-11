@@ -42,6 +42,7 @@ VARIANTS = {
     'gate-off': {'ANC_GATE': '0'},
     'gate-w-off': {'ANC_GATE_W': '0'},
     'tach-gate-off': {'ANC_TACH': '1', 'ANC_GATE': '0'},
+    'tach-err-f0-off': {'ANC_TACH': '1', 'ANC_TRIP_ERR_F0': '0'},
     'buttons-off': {'ANC_BUTTONS': '0'},
     'prints-5': {'ANC_PRINTS_AFTER_START': '5'},
     'peak-meter': {'ENABLE_SLOT_PEAK_METER': '1'},
