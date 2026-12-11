@@ -19,7 +19,7 @@ measurements/anc_paths/second_path.bin when it passes the firmware's checks (Loa
 second_path.h. The file stores that S-hat's FNV-1a hash and the firmware refuses a table made for another S-hat, so
 run this again after every new S-hat (export_paths.py S ... --runtime, or a new second_path.h).
 
-  python tools/tach_table.py [--orders 1,6] [--tau 0.02] [--max-db 3] [--band 150-4000] [--f0 100-700] [--step 0.5]
+  python tools/tach_table.py [--orders 1,5,6] [--tau 0.02] [--max-db 3] [--band 150-4000] [--f0 100-700] [--step 0.5]
                              [--s-hat FILE] [--out FILE]
 
 File format: anc_tach.h. The printout gives, every --every Hz of f0, the step scale s, the predicted largest
@@ -179,7 +179,9 @@ def write(path, f0, C, orders, tau, max_db, band, h, note):
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument('--orders', default='1,6', help='fan orders k, comma separated (default 1,6)')
+    ap.add_argument('--orders', default='1,5,6',
+                    help='fan orders k, comma separated (default 1,5,6; 5 f0 left out in 1,6 was the loudest '
+                         'fan tone left with the tach build, 2026-12-10)')
     ap.add_argument('--tau', type=float, default=0.02, help='time constant of every order before the scaling, s '
                                                            '(default 0.02, as tach_sim)')
     ap.add_argument('--max-db', type=float, default=SENS_MAX_DB,
