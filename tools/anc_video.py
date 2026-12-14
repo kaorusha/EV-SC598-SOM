@@ -10,7 +10,7 @@ A video made from a recording (anc_labtest.py run, best with --buttons and SW4 /
 The sound track is what the Err mic picked up, so viewers with headphones hear the tones go away.
 
   python tools/anc_video.py <wav> [--from S] [--to S] [--fps 15] [--level DBFS] [--out FILE] [--stills S ...]
-                                  [--ref WAV ... [--duties NAME ...]]
+                                  [--ref WAV ... [--duties NAME ...]] [--off a:b,c:d]
 
 --from and --to are seconds from the ANC start. Default: 3 s before the first pushbutton edge (or speed change) to
 5 s after the last one, or 2-40 s when there are none. Keep the clip out of stretches where J17 L was frozen: the
@@ -24,6 +24,12 @@ line above the ANC band follows f0); while the fan is between duties the numbers
 from the tones, as in "speed", so such a run needs no --buttons (and should not have them: a speed change looks
 like a switch to the pushbutton search). --duties names the duties, the run's own first (e.g. --duties 100% 50%);
 default: their f0.
+
+ANC off from stretches of the run (2026-12-14): --off a:b,c:d (s re the ANC start) takes the gray curve and the dB
+numbers from those stretches instead of the 10 s before the start, e.g. the SW4-off stretches of a pushbutton run. The
+fan tones at the Err mic change with where people sit or stand: in 1214 fan100 the wait had 6 f0 5-7 dB louder than
+the SW4-off stretches, so against the wait the numbers were off by that much, even while the output was off. Not with
+--ref. The sound gain still comes from the wait.
 
 The sound keeps one gain for the whole clip, so on and off keep their real difference. The ANC-off rms (of the
 run's own duty) is brought to --level (default -24 dBFS) and peaks are soft-limited.
@@ -62,7 +68,8 @@ CAPTION = {'ANC start': 'ANC 啟動', 'output on': 'ANC 輸出打開', 'restart 
 
 
 def masked_welch(x, a, b):
-    """Welch PSD (NPER, 50% overlap) over [a, b) s, without segments that touch a frozen stretch of J17 L."""
+    """Welch PSD (NPER, 50% overlap) over [a, b) s, without segments that touch a frozen stretch of J17 L; returns
+    (f, psd, number of segments)."""
     i0 = max(int(a * FS), 0)
     seg = x[i0:int(b * FS)]
     ok = lt.frozen_free(x, a, b)
@@ -75,7 +82,7 @@ def masked_welch(x, a, b):
             n += 1
     if n == 0:
         sys.exit(f'No clean {NPER}-sample segment in {a:.1f}-{b:.1f} s.')
-    return np.fft.rfftfreq(NPER, 1 / FS), acc / n
+    return np.fft.rfftfreq(NPER, 1 / FS), acc / n, n
 
 
 def tone_power(f, p, fc):
@@ -94,9 +101,12 @@ def tones_shown(f0, band):
     return [k for k, _ in TONES if k in (1, 6) or k * f0 <= hi]
 
 
-def off_reference(x, ta, f0, name, band):
-    """ANC off of one duty: the spectrum of the 10 s before the ANC start, f0, the tones shown and their powers."""
-    f, p = masked_welch(x, ta - 10.5, ta - 0.5)
+def off_reference(x, ta, f0, name, band, spans=None):
+    """ANC off of one duty: the spectrum of the 10 s before the ANC start, or of the stretches (a, b) in s re the ANC
+    start (--off, pooled by their segment counts), f0, the tones shown and their powers."""
+    parts = [masked_welch(x, ta + a, ta + b) for a, b in (spans or [(-10.5, -0.5)])]
+    n = sum(k for _, _, k in parts)
+    f, p = parts[0][0], sum(q * k for _, q, k in parts) / n
     return dict(f=f, p=p, f0=f0, name=name, shown=tones_shown(f0, band),
                 tone={k: tone_power(f, p, k * f0) for k, _ in TONES})
 
@@ -188,7 +198,7 @@ def set_marks(marks, ref):
         text.set_visible(k in ref['shown'])
 
 
-def build_figure(refs, sel, speed_mode):
+def build_figure(refs, sel, speed_mode, off_label=None):
     import matplotlib
     matplotlib.use('Agg')
     import matplotlib.pyplot as plt
@@ -202,7 +212,7 @@ def build_figure(refs, sel, speed_mode):
     head.axis('off')
     f = refs[0]['f'][sel]
     dbs = [10 * np.log10(r['p'][sel] + 1e-30) for r in refs]
-    label = 'ANC 關（同一轉速，啟動前 10 秒平均）' if speed_mode else 'ANC 關（啟動前 10 秒平均）'
+    label = off_label or ('ANC 關（同一轉速，啟動前 10 秒平均）' if speed_mode else 'ANC 關（啟動前 10 秒平均）')
     (ref_line,) = ax.plot(f, dbs[0], color=C_OFF, lw=1.2, label=label)
     (live,) = ax.plot(f, dbs[0], color=C_ON, lw=1.0, label='現在')
     marks = []
@@ -279,16 +289,22 @@ def main():
     ap.add_argument('--ref', nargs='+', default=[],
                     help='speed changes: runs at the other fan duties (their wait phase is the ANC off there)')
     ap.add_argument('--duties', nargs='+', help='with --ref: names of the duties, the run itself first (100%% 50%%)')
+    ap.add_argument('--off', help='ANC off for the gray curve and the dB numbers: these stretches of the run, s re the '
+                                  'ANC start, as a:b,c:d (e.g. the SW4-off stretches), instead of the 10 s before the '
+                                  'start; not with --ref')
     a = ap.parse_args()
     if a.duties and not a.ref:
         sys.exit('--duties goes with --ref.')
+    if a.off and a.ref:
+        sys.exit('--off goes without --ref: with --ref, each duty\'s ANC off is its wait phase.')
+    spans = [tuple(float(v) for v in s.split(':')) for s in a.off.split(',')] if a.off else None
 
     m = lt.measure(a.wav)
     base, ta = m['base'], m['ta']
     _, x, _, _ = lt.load_run(a.wav)
     band = m['log']['band']
     sp = speed_track(a.wav, x, ta, a.ref, a.duties, band) if a.ref else None
-    refs = sp['refs'] if sp else [off_reference(x, ta, m['f0'], None, band)]
+    refs = sp['refs'] if sp else [off_reference(x, ta, m['f0'], None, band, spans)]
     changes = sp['changes'] if sp else []
     tl = timeline(m, sp)
     marks_t = sorted([te - ta for te, _, k in tl if k != 'ANC start'] + [te - ta for te, _, _ in changes])
@@ -298,7 +314,7 @@ def main():
     ca, cb = ta + t_from, ta + t_to
     sel = (refs[0]['f'] >= F_LO) & (refs[0]['f'] <= F_HI)
 
-    g = build_figure(refs, sel, sp is not None)
+    g = build_figure(refs, sel, sp is not None, 'ANC 關（同一段錄音 SW4 關的時段平均）' if spans else None)
     cursor = draw_bar(g['bar'], tl, ca, cb, ta, duty_stretches(changes, refs, ca, cb) if sp else ())
     shown = [0]   # the duty whose reference and tone marks are drawn (kept while the fan is between duties)
 
