@@ -22,7 +22,7 @@ no ANC.
                                                          the fan tach reference (ANC_TACH, anc_tach.h). Its step
                                                          table must match the S-hat (tools/tach_table.py)
   python tools/anc_labtest.py analyze <wav> [--f0 HZ] [--buttons]   again, from the saved files
-  python tools/anc_labtest.py report <wav> [<wav> ...] [--labels ...] [--out DIR] [--name PREFIX]
+  python tools/anc_labtest.py report <wav> [<wav> ...] [--labels ...] [--out DIR] [--name PREFIX] [--windows=OFF/ON ...]
                                                          slide figures for 1-3 runs (below)
   python tools/anc_labtest.py diag <wav>                 ANC_DIAG output after a divergence trip ([DIAG] lines, snapshot)
   python tools/anc_labtest.py track <wav> [--step S]     second by second: fan f0 and tones, frozen J17 L (dumps)
@@ -95,6 +95,11 @@ change is, including what got louder). "report" writes both, plus the attenuatio
 by side, e.g. for the 11/17 band-pass comparison:
   python tools/anc_labtest.py report "measurements/anc_test/1117 ANC fan100 band400-1500 labS.wav"
       "measurements/anc_test/1117 ANC fan100 band400-5000 labS diag.wav" --name "1117 band 400-1500 vs 400-5000"
+A speed-change run holds several duties: --windows (once per wav, with "=") picks the ANC off and on stretches in s re
+the ANC start, and the same wav may be given again, e.g. 50 % against the wait phase and 100 % against the stretch
+after SW4 off (2026-12-14):
+  python tools/anc_labtest.py report "<run>.wav" "<run>.wav" --labels "50 %" "100 %"
+      --windows=-10.5:-0.5/10:29.5,67:90 --windows=181:233.5/36:59.5,96:120
 """
 import argparse
 import json
@@ -140,6 +145,7 @@ FROZEN_TOTAL_DB = 10.0     # time course: a window whose total is this far under
 SEG = int(0.5 * FS)        # PSD segment and hop
 HOP = int(0.25 * FS)
 COMPONENTS = ('f0', '2 f0', '5 f0', '6 f0', '400-560 Hz', '7-12 kHz', 'total')
+WIN_KEY = 'chosen stretches'   # measure(windows=...): the ANC-on window made of the report --windows on stretches
 INK, GRID = '#222222', '#e3e3e3'
 C_OFF, C_ON = '#7a7a7a', '#2a6fdb'
 C_COMP = {'f0': '#159a85', '2 f0': '#d9822b', '6 f0': '#8e44ad', '7-12 kHz': '#b07d12', 'total': '#7a7a7a'}
@@ -407,6 +413,72 @@ def mean_psd(x, a, b, skip_frozen=True, exclude=()):
             acc += 2 * np.abs(np.fft.rfft(seg[i:i + SEG] * w)) ** 2 / norm
             n += 1
     return np.fft.rfftfreq(SEG, 1 / FS), acc / max(n, 1), n
+
+
+def spans_psd(x, spans, exclude=()):
+    """mean_psd pooled over several (a, b) s stretches, each weighted by its number of segments."""
+    acc, n, f = 0.0, 0, None
+    for a, b in spans:
+        f, p, k = mean_psd(x, a, b, exclude=exclude)
+        acc, n = acc + p * k, n + k
+    return f, acc / max(n, 1), n
+
+
+def window_parts(x, f, f0, spans, exclude=()):
+    """report --windows: the mean PSD of each on stretch with its own f0. A speed-change run comes back to a duty a
+    few tenths of a Hz off: on 2026-12-14 the three 50 % stretches had f0 304.4, 304.7, 304.8 Hz, which moved 12 f0 by
+    up to 5.5 Hz in a +-TONE_HW window fixed at 12 x 304.36 Hz, where a weak line at 3648-3650 Hz that does not follow
+    the speed sat instead (found by the tach session: 12 f0 +15.8 dB at the fixed f0, +17.9 here; the weak line, 7 Hz
+    from 12 f0 in the last stretch, still leaks into its window; speed's f0 on 18 f0 alone read that stretch 0.25 Hz
+    high, which moved the window away from the weak line and gave +20.4 there). f0 = the median of
+    k f0 / k over the fan lines up to 12 kHz that stand SPEED_PROM_DB over their surroundings (the line ANC takes away
+    drops out, and one line alone can be off: 18 f0 gave 305.08 Hz where 2, 4, 7, 24 f0 gave 304.76-304.84); the
+    stretch's f0 stays the ANC-off f0 when no line qualifies. Returns [(psd, segments, f0)], stretches without a
+    segment left out."""
+    parts = []
+    for a, b in spans:
+        _, p, n = mean_psd(x, a, b, exclude=exclude)
+        if n == 0:
+            continue
+        est = []
+        for k in range(1, int(12000 // f0) + 1):
+            hw = min(SPEED_TRACK * k * f0, 0.4 * f0)
+            fk, prom = find_f0(f, p, k * f0 - hw, k * f0 + hw)
+            if prom >= SPEED_PROM_DB:
+                est.append(fk / k)
+        parts.append((p, n, float(np.median(est)) if est else f0))
+    return parts
+
+
+def pooled_components(f, parts):
+    """components() of each window_parts stretch at its own f0, averaged with the segment counts as weights."""
+    n = sum(pn for _, pn, _ in parts)
+    c = {}
+    for p, pn, fk in parts:
+        for q, v in components(f, p, fk).items():
+            c[q] = c.get(q, 0.0) + v * pn / n
+    return c
+
+
+def pooled_tone(f, parts, k):
+    """Sum of the PSD bins within TONE_HW of k f0, each window_parts stretch at its own f0, segment-weighted."""
+    n = sum(pn for _, pn, _ in parts)
+    return sum(pn * float(np.sum(p[np.abs(f - k * fk) <= TONE_HW])) for p, pn, fk in parts) / n
+
+
+def parse_windows(s):
+    """report --windows value "OFF/ON": each a comma list of a:b in s re the ANC start. Returns (off, on) lists of
+    (a, b)."""
+    try:
+        off, on = s.split('/')
+        conv = lambda t: [tuple(float(v) for v in w.split(':')) for w in t.split(',') if w.strip()]   # noqa: E731
+        off, on = conv(off), conv(on)
+        if not off or not on or any(len(w) != 2 or w[1] <= w[0] for w in off + on):
+            raise ValueError
+        return off, on
+    except ValueError:
+        sys.exit(f'--windows "{s}": give OFF/ON, each a comma list of a:b (s re the ANC start, b > a), '
+                 'e.g. --windows=-10.5:-0.5/10:29.5,67:90')
 
 
 def find_f0(f, p, lo, hi):
@@ -758,12 +830,16 @@ def switch_analysis(x, ta, f0, band, t_end, stops, buttons=False):
                 ignored_on=ignored_on, buttons=buttons)
 
 
-def measure(wav, f0=None, buttons=None):
+def measure(wav, f0=None, buttons=None, windows=None):
     """PSDs, f0, the attenuation per window, the time course and the output switches of one run, for analyze and
     report. buttons: a pushbutton test (default: "buttons" in the .json, set by run --buttons).
 
     ANC on ends 0.5 s before a divergence trip (the guard muted the speaker there) or a timed switch-off. In a
-    pushbutton test it also leaves out the stretches where the output was switched off (switch_analysis)."""
+    pushbutton test it also leaves out the stretches where the output was switched off (switch_analysis).
+
+    windows: (off, on) lists of (a, b) s re the ANC start (parse_windows) instead of the wait phase and the steady
+    window, e.g. one fan duty of a speed-change run against its own ANC off (the wait phase, or after SW4 off); the
+    time course then keeps only the 2 s windows inside the on stretches."""
     base, x, meta, log = load_run(wav)
     if buttons is None:
         buttons = bool(meta.get('buttons', False))
@@ -773,7 +849,12 @@ def measure(wav, f0=None, buttons=None):
         ta, ta_how = meta['anc_start_s'], 'anc_start_s in the .json'
     else:
         ta, ta_how = find_anc_start(x, log, t_r, t_x)
-    f, p_off, n_off = mean_psd(x, ta - 10.5, ta - 0.5)
+    manual = [(float(a), float(b)) for a, b in meta.get('exclude_s', [])]   # by hand in the .json, s re the ANC start
+    by_hand = [(ta + a, ta + b) for a, b in manual]
+    if windows:
+        f, p_off, n_off = spans_psd(x, [(ta + a, ta + b) for a, b in windows[0]], by_hand)
+    else:
+        f, p_off, n_off = mean_psd(x, ta - 10.5, ta - 0.5)
     if f0 is None:
         f0, f0_text = fan_f0(f, p_off)
     else:
@@ -799,19 +880,24 @@ def measure(wav, f0=None, buttons=None):
     else:
         win[after_key] = (t_trip + 1.0, dur - 1.0)   # status prints are back: skip frozen stretches
     win = {k: v for k, v in win.items() if v[1] - v[0] >= 3.0}
-    manual = [(float(a), float(b)) for a, b in meta.get('exclude_s', [])]   # by hand in the .json, s re the ANC start
-    by_hand = [(ta + a, ta + b) for a, b in manual]
+    if windows:
+        win = {WIN_KEY: (ta + min(a for a, _ in windows[1]), ta + max(b for _, b in windows[1]))}
     excl = list(sw.get('exclude', [])) + by_hand   # output switched off (SW4, a restart's dip): not ANC on
-    spec, nseg, res = {'ANC off': p_off}, {'ANC off': n_off}, {}
+    spec, nseg, res, parts = {'ANC off': p_off}, {'ANC off': n_off}, {}, None
     for k, (a, b) in list(win.items()):
-        _, p, n = mean_psd(x, a, b, skip_frozen=(k == after_key), exclude=by_hand if k == after_key else excl)
+        if k == WIN_KEY:
+            parts = window_parts(x, f, f0, [(ta + a, ta + b) for a, b in windows[1]], excl)
+            n = sum(pn for _, pn, _ in parts)
+            p = sum(pp * pn for pp, pn, _ in parts) / max(n, 1)
+        else:
+            _, p, n = mean_psd(x, a, b, skip_frozen=(k == after_key), exclude=by_hand if k == after_key else excl)
         if n == 0:
             del win[k]
             continue
         spec[k], nseg[k] = p, n
-        c = components(f, p, f0)
+        c = pooled_components(f, parts) if k == WIN_KEY else components(f, p, f0)
         res[k] = {q: 10 * np.log10(c_off[q] / max(c[q], 1e-30)) for q in COMPONENTS}
-    on_key = next((k for k in ('steady (attached)', 'first 5 s') if k in win), None)
+    on_key = next((k for k in (WIN_KEY, 'steady (attached)', 'first 5 s') if k in win), None)
     segs, contrast = [], None      # with pushbutton edges: levels of each on / off stretch, and on vs off pooled
     if any(e['kind'] in SW_KINDS for e in sw.get('events', [])):
         pool = {'on': [0.0, 0], 'off': [0.0, 0]}
@@ -834,6 +920,8 @@ def measure(wav, f0=None, buttons=None):
     for a in np.arange(ta - 10.0, dur - 2.0, 1.0):
         if ta - 2.0 < a < ta:
             continue
+        if windows and not any(ta + wa <= a and a + 2.0 <= ta + wb for wa, wb in windows[1]):
+            continue
         _, p, n = mean_psd(x, a, a + 2.0, skip_frozen=a < ta or (t_trip is not None and a + 2.0 > t_trip))
         if n == 0:
             continue
@@ -847,7 +935,7 @@ def measure(wav, f0=None, buttons=None):
                 stop_label=stop_label, stop_text=stop_text, f=f, f0=f0, f0_text=f0_text, c_off=c_off, win=win,
                 spec=spec, nseg=nseg, res=res, on_key=on_key, tt=np.array(tt),
                 rows={q: rows[:, i] for i, q in enumerate(COMPONENTS)}, sw=sw, segs=segs, contrast=contrast,
-                manual=manual)
+                manual=manual, windows=windows, parts=parts)
 
 
 def manual_text(m):
@@ -1657,7 +1745,11 @@ def floor_changes(m):
     def ratio(sel):
         return float(10 * np.log10(p_off[sel].sum() / max(p_on[sel].sum(), 1e-30)))
     bands = {(lo, hi): ratio((f >= lo) & (f < hi) & far) for lo, hi in FLOOR_BANDS}
-    tones = {k: ratio(np.abs(f - k * f0) <= TONE_HW) for k in (12, 18)}
+    if m.get('parts'):   # report --windows: each on stretch at its own f0 (window_parts)
+        tones = {k: float(10 * np.log10(p_off[np.abs(f - k * f0) <= TONE_HW].sum()
+                                        / max(pooled_tone(f, m['parts'], k), 1e-30))) for k in (12, 18)}
+    else:
+        tones = {k: ratio(np.abs(f - k * f0) <= TONE_HW) for k in (12, 18)}
     fc, a_off = octave_avg(f, p_off)
     _, a_on = octave_avg(f, p_on)
     d = 10 * np.log10(a_off / np.maximum(a_on, 1e-30))
@@ -1733,15 +1825,18 @@ def perceived_lines(lab, m, names):
             '    tone-to-noise ratio, ANC off -> on: ' + ', '.join(tnr)]
 
 
-def report(wavs, labels=None, f0s=None, out=None, name='anc_lab', title=None):
+def report(wavs, labels=None, f0s=None, out=None, name='anc_lab', title=None, windows=None):
     """Slide figures for 1-3 runs: <name>_bars.png (attenuation per component), <name>_spectrum.png (Err spectrum,
-    ANC off and on, with off - on per 1/24 octave), <name>_time.png (attenuation over time) and <name>.txt."""
+    ANC off and on, with off - on per 1/24 octave), <name>_time.png (attenuation over time) and <name>.txt.
+    windows: one "OFF/ON" string per wav (parse_windows) instead of the wait phase and the steady window; the same
+    wav may be given more than once, e.g. a speed-change run's 50 % and 100 % stretches."""
     if len(wavs) > len(C_RUN):
         sys.exit(f'At most {len(C_RUN)} runs per figure.')
-    for opt, v in (('--labels', labels), ('--f0', f0s)):
+    for opt, v in (('--labels', labels), ('--f0', f0s), ('--windows', windows)):
         if v and len(v) != len(wavs):
             sys.exit(f'Give one {opt} value per wav.')
-    runs = [measure(w, f0s[i] if f0s else None) for i, w in enumerate(wavs)]
+    wins = [parse_windows(s) for s in windows] if windows else [None] * len(wavs)
+    runs = [measure(w, f0s[i] if f0s else None, windows=wins[i]) for i, w in enumerate(wavs)]
     for m in runs:
         if m['on_key'] is None:
             sys.exit(f'{m["base"].name}: no ANC-on window of 3 s or more (the guard tripped too early).')
@@ -1759,12 +1854,20 @@ def report(wavs, labels=None, f0s=None, out=None, name='anc_lab', title=None):
         names = slide_names(float(np.mean(f0s_run)))
     steady = all(m['on_key'] == 'steady (attached)' for m in runs)
     L = [f'anc_labtest.py report, {time.strftime("%Y-%m-%d %H:%M")}']
+    span = lambda ws: ', '.join(f'{a:+.1f}..{b:+.1f}' for a, b in ws)   # noqa: E731
     for lab, m in zip(labels, runs):
         a, b = m['win'][m['on_key']]
         L += [f'{lab}: {m["base"].name}.wav', f'  {m["f0_text"]}',
-              f'  ANC start {m["ta"]:.2f} s: {m["ta_how"]}',
-              f'  ANC off {m["ta"] - 10.5:.1f}-{m["ta"] - 0.5:.1f} s ({m["nseg"]["ANC off"]} segments of 0.5 s); '
-              f'ANC on = {m["on_key"]} {a:.1f}-{b:.1f} s ({m["nseg"][m["on_key"]]} segments)']
+              f'  ANC start {m["ta"]:.2f} s: {m["ta_how"]}']
+        if m['windows']:
+            L.append(f'  ANC off = {span(m["windows"][0])} s re the ANC start ({m["nseg"]["ANC off"]} segments of '
+                     f'0.5 s); ANC on = {span(m["windows"][1])} s ({m["nseg"][m["on_key"]]} segments)')
+            L.append('  each on stretch measured at its own f0: '
+                     + ', '.join(f'{fk:.2f}' for _, _, fk in m['parts']) + ' Hz (tones and 12 / 18 f0; the spectrum '
+                     'figure pools the stretches)')
+        else:
+            L.append(f'  ANC off {m["ta"] - 10.5:.1f}-{m["ta"] - 0.5:.1f} s ({m["nseg"]["ANC off"]} segments of 0.5 s); '
+                     f'ANC on = {m["on_key"]} {a:.1f}-{b:.1f} s ({m["nseg"][m["on_key"]]} segments)')
         if manual_text(m):
             L.append('  ' + manual_text(m))
         if m['t_trip'] is not None:
@@ -1791,7 +1894,8 @@ def report(wavs, labels=None, f0s=None, out=None, name='anc_lab', title=None):
     import matplotlib.pyplot as plt
     with plt.rc_context(SLIDE_RC):
         report_bars(plt, runs, labels, names, out / f'{name}_bars.png',
-                    title or ('Steady state from 10 s after the ANC start (above 0 = quieter)' if steady
+                    title or ('ANC on and off over the chosen stretches (above 0 = quieter)' if windows
+                              else 'Steady state from 10 s after the ANC start (above 0 = quieter)' if steady
                               else 'ANC on, before the trip or switch-off where there is one (above 0 = quieter)'))
         report_spectrum(plt, runs, labels, out / f'{name}_spectrum.png')
         report_time(plt, runs, labels, names, out / f'{name}_time.png')
@@ -2126,6 +2230,10 @@ def main():
     p.add_argument('--out', help='folder for the figures (default: the folder of the first wav)')
     p.add_argument('--name', default='anc_lab', help='file prefix: <name>_bars.png, _spectrum.png, _time.png, .txt')
     p.add_argument('--title', help='title of the bar chart')
+    p.add_argument('--windows', action='append',
+                   help='once per wav, with "=": --windows=OFF/ON, each a comma list of a:b in s re the ANC start, '
+                        'instead of the wait phase and the steady window (a wav may be given again with other '
+                        'windows), e.g. --windows=-10.5:-0.5/10:29.5,67:90')
     d = sub.add_parser('diag')
     d.add_argument('wav')
     k = sub.add_parser('track', help='second by second: fan f0 and tones, 7-12 kHz, total, frozen J17 L')
@@ -2170,7 +2278,7 @@ def main():
     elif a.cmd == 'analyze':
         analyze(a.wav, a.f0, a.buttons)
     elif a.cmd == 'report':
-        report(a.wav, a.labels, a.f0, a.out, a.name, a.title)
+        report(a.wav, a.labels, a.f0, a.out, a.name, a.title, a.windows)
     elif a.cmd == 'diag':
         diag(a.wav)
     elif a.cmd == 'track':
