@@ -281,6 +281,10 @@ def replay(a):
     ax1.set_ylabel('f0 (Hz)')
     ax1.set_title(f'{Path(a.wav).stem}{" — " + a.tag if a.tag else ""}\n{base_txt}', fontsize=10)
     cols = {'fixed (now)': '#2f6db5', 'f0^5 two-sided': '#d9822b', 'f0^5 up-only': '#3a9a5b'}
+    spare = ['#8e44ad', '#17a2b8', '#b5651d', '#e377c2', '#7f7f7f']   # other curves (e.g. f0^5.5 up-only) get the next
+    for name, *_ in rows:                                            # colour not yet given out: no two curves match
+        if name not in cols:
+            cols[name] = next((c for c in spare if c not in cols.values()), None)
     for name, tr, trip, gs in rows:
         ax2.plot(rel, tr, lw=1.2, label=name + (f' (trip +{trip:.1f} s)' if trip is not None else ''),
                  color=cols.get(name))
