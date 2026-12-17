@@ -13,7 +13,11 @@ While run records, a REC clock line counts the time in the recording (from the s
 time in the .wav) and says what runs: the wait, ANC on (start estimated), the runner exit. Do the events of a test
 (a door, people, sounds) by this clock instead of a stopwatch, and put their times in --notes. When the runner fails
 (e.g. "Failed passing JTAG loop test", rc not 0) the clock line and the last line of the run say so: such a run has
-no ANC.
+no ANC. With the Tach build the board's [TACH] status lines (every 2 s of the 15 s wait before ANC starts) are printed
+as soon as CCES_runner passes them on, with their REC time. Into a pipe the runner passes its output on in pieces: on
+2026-12-17 the first two came at REC 0:28, about 11 s before ANC started, and the other five only at the runner exit
+(.json tach_live has the times). "no lock" means no tach signal (the tachometer is the tach line's pull-up, and the
+tach cable goes in J16), and the speaker then stays silent for the whole run (2026-12-17: tachometer left unplugged).
 
   python tools/anc_labtest.py check                      silent: build time, US205, Windows volume, input level now
   python tools/anc_labtest.py run --name "1117 ANC fan100 band400-1500" [--timeout 100] [--notes "..."] [--cces DIR]
@@ -298,6 +302,45 @@ class Clock:
             self.out.flush()
 
 
+TACH_LINE = re.compile(r'^\[TACH #\d+\] (locked|no lock)\b')   # the Tach build's status line (anc_tach.c)
+
+
+def runner_stream(cmd, timeout, on_line):
+    """Run the CCES runner and return (stdout + stderr, rc) as subprocess.run(capture_output=True) gave them, rc None
+    after the timeout; on_line gets each stdout line (the board's prints) as it arrives, in a reader thread."""
+    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, encoding='utf-8',
+                            errors='replace')
+    parts = {'out': [], 'err': []}
+
+    def pump(stream, key, live):
+        for line in stream:
+            parts[key].append(line)
+            if live:
+                try:
+                    on_line(line.rstrip('\n'))
+                except Exception as e:  # noqa: BLE001  a print problem must not lose the log
+                    parts['err'].append(f'[anc_labtest] live print failed: {e}\n')
+        stream.close()
+
+    readers = [threading.Thread(target=pump, args=(proc.stdout, 'out', True), daemon=True),
+               threading.Thread(target=pump, args=(proc.stderr, 'err', False), daemon=True)]
+    for r in readers:
+        r.start()
+    try:
+        rc = proc.wait(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        proc.wait()
+        rc = None
+    except BaseException:   # Ctrl+C: stop the runner, as subprocess.run does
+        proc.kill()
+        raise
+    for r in readers:
+        r.join(5)
+    out = ''.join(parts['out']) + ''.join(parts['err'])
+    return (out, rc) if rc is not None else (out + '\n[anc_labtest] runner timed out', None)
+
+
 def run(a):
     runner, preload = cces_paths(a.cces)
     sd = pm.import_sounddevice()
@@ -335,18 +378,27 @@ def run(a):
     print(f'Recording from {time.strftime("%H:%M:%S")}; runner at {mmss(PRE_S)}, program about '
           f'{mmss(PRE_S + PROG_AFTER_RUNNER)}, ANC about {mmss(anc_at)}. The REC clock below is the time in the .wav:')
     clock = Clock(pos, anc_at)
+    tach_seen = []   # [REC s, line] of each [TACH] line when it arrived (.json tach_live: were they passed on live?)
+
+    def live(line):
+        """The Tach build's [TACH] lines as they come (every 2 s of the wait, none while ANC runs)."""
+        m = TACH_LINE.match(line)
+        if not m:
+            return
+        first_no_lock = m.group(1) == 'no lock' and not any(TACH_LINE.match(s)[1] == 'no lock' for _, s in tach_seen)
+        tach_seen.append([round(pos[0] / FS, 2), line])
+        clock.say(f'  REC {mmss(pos[0] / FS)}  board {line}')
+        if first_no_lock:
+            clock.say('  -> the tach is NOT locked: is the tachometer connected (it is the pull-up) and the tach cable '
+                      'in J16? The speaker stays silent until it locks.')
+
     with sd.InputStream(device=dev_index, channels=1, samplerate=FS, dtype='float32', latency=pm.LATENCY_S,
                         extra_settings=sd.WasapiSettings(exclusive=True), callback=cb):
         clock.start()
         time.sleep(PRE_S)
         t_start = time.perf_counter()
         wall_start = time.strftime('%Y-%m-%d %H:%M:%S')
-        try:
-            proc = subprocess.run(cmd, capture_output=True, text=True, encoding='utf-8', errors='replace',
-                                  timeout=a.timeout + 120)
-            out, rc = proc.stdout + proc.stderr, proc.returncode
-        except subprocess.TimeoutExpired as e:
-            out, rc = f'{e.stdout or ""}{e.stderr or ""}\n[anc_labtest] runner timed out', None
+        out, rc = runner_stream(cmd, a.timeout + 120, live)
         t_exit = time.perf_counter()
         t_rec = pos[0] / FS
         if rc == 0:
@@ -367,7 +419,7 @@ def run(a):
     meta = dict(fs=FS, started=wall_start, runner_start_s=round(to_s(t_start), 3),
                 runner_exit_s=round(to_s(t_exit), 3), runner_rc=rc, runner_timeout_s=a.timeout,
                 runner_cmd=subprocess.list2cmdline(cmd), xruns=flags, source=pm.git_state(), notes=a.notes,
-                buttons=a.buttons, config=a.config, **info)
+                buttons=a.buttons, config=a.config, tach_live=tach_seen, **info)
     Path(str(base) + '.json').write_text(json.dumps(meta, ensure_ascii=False, indent=1), encoding='utf-8')
     print('Saved', base.name, '.wav/.log/.json')
     if DIAG_FILE.exists() and DIAG_FILE.stat().st_mtime > t_wall0:
